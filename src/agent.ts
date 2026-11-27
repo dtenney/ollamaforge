@@ -44,6 +44,7 @@ import { buildMemoryNudge as _buildMemoryNudge, buildOrientationAnchor as _build
 import { findFileByName as _findFileByName, findEditCandidates as _findEditCandidates } from './preEdit';
 import { assembleContext, AssembledContext } from './harness/contextAssembler';
 import { parseTextToolCalls, stripModelSelfTalk, stripToolBlocks, cleanNativeDisplayContent, cleanHistoryContent, classifyTurnOutcome } from './harness/responseParser';
+import { isProgressTool, isLookupOnlyTool, checkIdleTurn, buildIdleBreakMsg, buildIdleNudgeMsg, shouldFireVelocityNudge, buildVelocityNudgeMsg } from './harness/loopGuard';
 import type { TurnContext, AgentLimits, LoopState, ServiceDeps } from './harness/types';
 
 // â"€â"€ Tool definitions
@@ -3544,17 +3545,13 @@ IMPORTANT: This is background context only. If the user has given you a specific
             // gathering and start acting. This catches over-researching before the
             // read-saturation guard fires (which is per-tool-call, not per-turn).
             // Only fires once per run to avoid spiraling into nudge loops.
-            if (turn === 12 && this._editsThisRun === 0 && !this._isSweepTask
-                && this._toolCallsThisRun.length >= 6
-                && !this._velocityNudgeFiredThisRun) {
+            if (shouldFireVelocityNudge(turn, this._editsThisRun, this._isSweepTask, this._toolCallsThisRun, this._velocityNudgeFiredThisRun)) {
                 const readToolCount = this._toolCallsThisRun.filter(t =>
                     t.name === 'read_file' || t.name === 'shell_read' || t.name === 'find_files' || t.name === 'search_files'
                 ).length;
-                if (readToolCount >= 4) {
-                    this._velocityNudgeFiredThisRun = true;
-                    logWarn(`[agent] Velocity check: ${turn} turns, 0 writes, ${readToolCount} reads — injecting act nudge`);
-                    this.history.push({ role: 'user', content: `[SYSTEM: You have spent ${turn} turns reading and researching with no file changes. If this is a write/edit task, you have enough context — stop reading and make the change now. Call write_file or edit_file with your changes. If this is a pure research or Q&A task, write your answer to the user and stop.]` });
-                }
+                this._velocityNudgeFiredThisRun = true;
+                logWarn(`[agent] Velocity check: ${turn} turns, 0 writes, ${readToolCount} reads — injecting act nudge`);
+                this.history.push({ role: 'user', content: buildVelocityNudgeMsg(turn, readToolCount) });
             }
 
             // Build system content only when toolMode changes
@@ -7855,20 +7852,19 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
             // Do NOT count tool-failure turns as idle — the model IS acting, just failing.
             // The edit_file failure escalation (trackEditFileFailures) handles repeated failures
             // by injecting a write_file hint and breaking the batch; that's the recovery path.
-            const _isIdleTurn = !_progressThisTurn;
+            const _isIdleTurn = checkIdleTurn(_progressThisTurn);
             if (_isIdleTurn) {
                 this._idleTurns++;
                 if (this._idleTurns >= this.IDLE_TURN_MAX) {
                     logWarn(`[agent] Idle-turn limit reached (${this._idleTurns} turns with no progress) -- breaking`);
-                    const idleBreakMsg = `[SYSTEM: You have completed ${this._idleTurns} consecutive turns without making meaningful progress (no file writes, edits, or commands). You appear to be spinning. STOP researching. Either: (1) make the edit/command you have been planning, or (2) tell the user what is blocking you and ask for guidance. Do NOT search or read more files.]`;
-                    this.history.push({ role: 'user', content: idleBreakMsg });
+                    this.history.push({ role: 'user', content: buildIdleBreakMsg(this._idleTurns) });
                     loopExhausted = false;
                     post({ type: 'turnLimit', text: `**Agent paused** — ${this._idleTurns} turns with no progress.\n\nThe agent was searching or planning but not making changes. Say "keep going" to resume, or give more specific direction.`, canAutoContinue: false, longSession: false });
                     break;
                 } else if (this._idleTurns === this.IDLE_TURN_NUDGE && !this._idleNudgeFired) {
                     this._idleNudgeFired = true;
                     logWarn(`[agent] Idle-turn nudge at turn ${this._idleTurns} -- injecting progress prompt`);
-                    this.history.push({ role: 'user', content: `[SYSTEM: You have now spent ${this._idleTurns} turns without writing, editing, or running commands. You are spinning. If you have enough information, make the change NOW. If you are blocked, say so explicitly and stop searching.]` });
+                    this.history.push({ role: 'user', content: buildIdleNudgeMsg(this._idleTurns) });
                 }
             } else {
                 this._idleTurns = 0;
@@ -7971,28 +7967,11 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
             // passive reads with no forward motion) increment the stall counter.
             // memory_tier_write alone (bookkeeping on an idle turn) does not count as real
             // progress — only count it when other meaningful work also happened this run.
-            const madeProgressThisRun = this._toolCallsThisRun.some(t =>
-                t.name === 'write_file' || t.name === 'edit_file' || t.name === 'edit_file_at_line'
-                || t.name === 'run_command' || t.name === 'shell_read'
-                || t.name === 'web_search' || t.name === 'web_fetch'
-                || t.name === 'run_command_pip' || t.name === 'run_command_destructive'
-                // search_files and find_files are active investigative work toward a goal
-                // (not idle narration) — including them prevents the no-write stall counter
-                // from firing on legitimate research-then-write tasks.
-                || t.name === 'search_files' || t.name === 'find_files'
-                // gather_context is a parallel multi-file read — using it is active investigation,
-                // not idle looping. Counts as progress so deep-research tasks (e.g. "write tests
-                // for X") don't hit the consecutive-no-write stall while reading the codebase.
-                || t.name === 'gather_context'
-            );
+            const madeProgressThisRun = this._toolCallsThisRun.some(t => isProgressTool(t.name));
             // Q&A detection: run used ONLY lookup/read tools (no state changes) — treat as a
             // complete answer regardless of how many web pages were fetched. This prevents a
             // "what are the dimensions?" web-research answer from auto-continuing in Trust/YOLO.
-            const onlyLookupToolsUsed = usedToolsThisRun && !this._toolCallsThisRun.some(t =>
-                t.name === 'write_file' || t.name === 'edit_file' || t.name === 'edit_file_at_line'
-                || t.name === 'run_command' || t.name === 'shell_read'
-                || t.name === 'run_command_pip' || t.name === 'run_command_destructive'
-            );
+            const onlyLookupToolsUsed = usedToolsThisRun && this._toolCallsThisRun.every(t => isLookupOnlyTool(t.name));
             // Pure Q&A detection: zero tools OR only lookup/read tools (web_search, web_fetch,
             // read_file, memory_search) used, AND the response is substantial (>400 chars = real
             // answer, not a brief mid-task status note). A "what are the dimensions?" question
