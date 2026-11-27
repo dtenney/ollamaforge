@@ -8828,6 +8828,14 @@ If the code looks correct, respond with exactly: OK`;
         } catch { /* malformed block -- ignore, main loop will parse it */ }
     }
 
+    /**
+     * Public delegation entry point for harness/toolDispatcher.ts (Phase 3.1).
+     * Thin wrapper around the private executeTool() — avoids changing call sites.
+     */
+    async dispatchTool(name: string, args: Record<string, unknown>, toolId: string): Promise<string> {
+        return this.executeTool(name, args, toolId);
+    }
+
     private async executeTool(
         name: string,
         args: Record<string, unknown>,
