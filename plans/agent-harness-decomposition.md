@@ -122,10 +122,16 @@ swappable model, swappable tools, swappable context strategy — each testable i
 - [ ] **4.1** `Agent.run()` becomes a thin orchestrator:
       build `TurnContext` → create `ContextAssembler` → create `ToolDispatcher` →
       call `TurnExecutor.execute()` → post results
+      → **4.1a done**: `_executeModelCall()` extracted (Phase 4.1a). Returns `TurnModelCallResult`
+        discriminated union (`'ok' | 'retry' | 'break'`). Removes 252 inline lines from the for
+        loop; converts 5 `break`/`continue` statements to return values. Build + 1206 tests pass.
+      → **4.1b pending**: Extract tool-dispatch batch loop body (~4,100 lines, 91 break/continue
+        statements). Requires systematic turn-result enum rollout across the tool dispatch section.
 - [ ] **4.2** Move remaining private fields to the appropriate harness modules
       (loop counters → `LoopGuard`, service refs → `TurnContext`, limits → config object)
 - [ ] **4.3** `Agent` class should be < 1000 lines (constructor is ~300 lines alone; target is thin orchestration, not arbitrary line count)
-- [ ] **4.4** Verify: `npm run bundle`, `npm run test:unit`, `npm run deploy` all pass
+- [x] **4.4** Verify: `npm run bundle`, `npm run test:unit`, `npm run deploy` all pass
+      → Done: build clean, 1206 tests passing after Phase 4.1a
 
 ## Phase 5 — Harness Test Expansion
 
@@ -173,7 +179,10 @@ swappable model, swappable tools, swappable context strategy — each testable i
   document it in the plan, and proceed. Do not stop to ask.
 
 ## Next action:
-Phase 4.1 — make Agent.run() a thin orchestrator by extracting the turn loop body
-into TurnExecutor. Requires refactoring 222 break/continue statements into a
-turn-result enum pattern. Consider splitting into 4.1a (model call extraction)
-and 4.1b (tool batch execution extraction) to keep each PR reviewable.
+Phase 4.1b — Extract the tool-dispatch batch loop body into a private method
+`_executeTurnBatch()` returning `TurnBatchResult`. This requires converting the
+91 break/continue statements in lines 3678–7873 into return values on the
+`TurnBatchResult` discriminated union. Recommended split:
+  - 4.1b-i: Extract the spiral-abort recovery block (lines 3678–3757, 2 break/continue)
+  - 4.1b-ii: Extract think-leak + tool call parsing (lines 3758–4350, ~25 break/continue)
+  - 4.1b-iii: Extract the full tool batch loop (lines 4350–7873, ~64 break/continue)

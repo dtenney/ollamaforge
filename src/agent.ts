@@ -3649,35 +3649,6 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 logInfo(`[agent] Using ${TOOL_DEFINITIONS.length} built-in + ${mcpTools.length} MCP tools`);
             }
 
-            post({ type: 'streamStart' });
-
-            // â"€â"€ Context budget nudge â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-            // Inject a synthetic system message each turn so the model always
-            // knows its remaining headroom and adjusts output size accordingly.
-            // Thresholds:   comfortable â‰¥30% remaining   ->  no special guidance
-            //               tight       15--30% remaining  ->  be concise
-            //               low         7--15% remaining   ->  chunk large tasks
-            //               critical    <7% remaining      ->  finish current step only
-            const remainingTokens = contextStats.modelLimit - contextStats.totalTokens;
-            const remainingPct = 100 - contextStats.usagePercentage;
-            let ctxBudgetNote: string;
-            if (remainingPct < 7) {
-                ctxBudgetNote = `[CONTEXT CRITICAL: ${Math.round(remainingPct)}% remaining (~${Math.round(remainingTokens / 1000)}k tokens). Finish the single tool call you are currently on, then stop and tell the user exactly what was completed and what still needs to be done, so they can say "keep going" to continue in a new context window.`;
-            } else if (remainingPct < 15) {
-                ctxBudgetNote = `[CONTEXT LOW: ${Math.round(remainingPct)}% remaining (~${Math.round(remainingTokens / 1000)}k tokens). If writing code, output ONE function or section at a time. After each chunk, stop and ask the user to confirm before continuing. Do not attempt to write an entire file in one response.]`;
-            } else if (remainingPct < 30) {
-                ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining. Continue the task normally — use search_files or offset+limit reads when possible to keep tool results small.]`;
-            } else if (contextStats.usagePercentage >= 50) {
-                ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining.]`;
-            } else {
-                ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining.]`;
-            }
-            // Use role:'user' not 'system' — some models (qwen3.8) reject system messages
-            // that appear anywhere other than position 0.
-            // Item 2.4: append a tool-choice bias note when context is tight
-            const toolBiasNote = buildToolBiasNote(remainingPct);
-            const ctxBudgetMsg: OllamaMessage = { role: 'user', content: `[SYSTEM: ${ctxBudgetNote}${toolBiasNote}]` };
-
             // Route to fast model when the previous turn was purely reads and no edits yet
             const effectiveModel = (prevTurnWasReadOnly && this._editsThisRun === 0)
                 ? routedFastModel : model;
@@ -3685,222 +3656,24 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 logInfo(`[routing] Using fast model "${effectiveModel}" for read-only turn`);
             }
 
-            let result: StreamResult;
-            _midStreamSpiralAborted = false;
-            try {
-                // Strip leaked tool-call XML artifacts and model bad-habit headers from
-                // streamed tokens before they reach the webview. Uses a line buffer so
-                // full lines can be evaluated before display -- this is the only reliable
-                // way to suppress patterns like "[emoji]'­ Thought process\n" that arrive
-                // token-by-token and would otherwise appear before a newline is seen.
-                let _streamLineBuf = '';
+            // ── Model call (Phase 4.1a) ───────────────────────────────────────────
+            // Stream the model response, applying stream filtering, spiral detection,
+            // pre-exec token accumulation, and all error handling. Returns a signal
+            // enum so this loop uses explicit control flow instead of nested try/catch.
+            const _mcResult = await this._executeModelCall({
+                effectiveModel, systemContent, tools,
+                memoryNudgeMsg, projectNudgeMsg,
+                contextStats, isThinkingModel: _isThinkingModel,
+                lastReadToolResultSize: _lastReadToolResultSize,
+                numPredictOverride: _numPredictOverride,
+                turn, model, post,
+            });
+            if (_mcResult.signal === 'retry') { turn += _mcResult.turnDelta; continue; }
+            if (_mcResult.signal === 'break') { loopExhausted = false; break; }
+            _midStreamSpiralAborted = _mcResult.spiralAborted;
+            _numPredictOverride = _mcResult.numPredictOverride;
+            const result = _mcResult.result;
 
-                // Safety threshold: if a line hasn't ended after 400 chars, flush it as-is
-                const MAX_LINE_BUF = 400;
-
-                const stripXmlArtifacts = _stripXmlArtifacts;
-
-                const filterCompleteLine = _filterCompleteLine;
-
-                // Does the current buffer look like the start of a suppressible single-line header?
-                const SUSPECT_PREFIX_RE = /^(?:[[emoji]'­[emoji]"[emoji] âœ¨]|#{1,3}\s*(?:Thought|Think|Analysis|Summary|Reasoning)|Let me know|Happy to help|Feel free to ask|Hope (?:this|that) helps)/i;
-
-                // Mid-stream spiral detector: accumulates visible content and aborts the stream
-                // early when it detects runaway repetition -- before thousands of garbage chars generate.
-                let _spiralBuf = '';
-                let _spiralAborted = false;
-                let _inToolBlock = false; // track whether we're streaming inside a <tool>...</tool> block
-                let _toolOpenCount = 0;   // incremental counter -- avoids rescanning full buffer each token
-                let _toolCloseCount = 0;
-                let _spiralCheckCounter = 0; // throttle: only run expensive checks every N tokens
-                const SPIRAL_CHECK_INTERVAL = 25; // check every 25 tokens (~150 chars) — reduce CPU during streaming
-                const checkSpiralMidStream = (text: string): boolean => {
-                    if (_spiralAborted) { return true; }
-                    _spiralBuf += text;
-
-                    // Track <tool> depth incrementally instead of rescanning the whole buffer.
-                    if (text.includes('<tool>'))  { _toolOpenCount  += (text.match(/<tool>/g)  ?? []).length; }
-                    if (text.includes('</tool>')) { _toolCloseCount += (text.match(/<\/tool>/g) ?? []).length; }
-                    _inToolBlock = _toolOpenCount > _toolCloseCount;
-                    if (_inToolBlock) { return false; }
-
-                    // Wait for enough model-generated content before checking -- tool output
-                    // echoed in the first ~2000 chars (esp. thinking tokens about SSH/JSON output)
-                    // can contain repeated tokens and must not trigger abort.
-                    if (_spiralBuf.length < 2000) { return false; }
-
-                    // Throttle: run expensive checks only every SPIRAL_CHECK_INTERVAL tokens.
-                    if ((++_spiralCheckCounter % SPIRAL_CHECK_INTERVAL) !== 0) { return false; }
-
-                    // Check for inline repetition only in the tail -- avoids false-positives on
-                    // tool-result data echoed near the start of the response.
-                    const tail = _spiralBuf.slice(-600);
-                    if (/(.{15,60})\1{5,}/.test(tail)) { _spiralAborted = true; return true; }
-                    // Check for line repetition: same line 5+ times in recent output (raised from 4
-                    // to reduce false-positives on SSH/log/JSON output with naturally repeated structure).
-                    const recentLines = _spiralBuf.slice(-1200).split('\n').map(l => l.trim()).filter(l => l.length > 15);
-                    if (recentLines.length >= 8) {
-                        const freq: Record<string, number> = {};
-                        for (const l of recentLines) { freq[l] = (freq[l] ?? 0) + 1; }
-                        if (Object.values(freq).some(c => c >= 5)) { _spiralAborted = true; return true; }
-                    }
-                    return false;
-                };
-
-                const streamFilter = (token: string): string => {
-                    const t = stripXmlArtifacts(token);
-                    if (!t) { return ''; }
-
-                    // Mid-stream spiral abort: stop generation before garbage floods the chat
-                    if (checkSpiralMidStream(t)) {
-                        _midStreamSpiralAborted = true;
-                        this.stopRef.stop = true;
-                        return '';
-                    }
-
-                    _streamLineBuf += t;
-
-                    // Fast path: if not in a suppressed block and buffer doesn't look suspicious, emit immediately.
-                    if (!SUSPECT_PREFIX_RE.test(_streamLineBuf)) {
-                        const out = _streamLineBuf;
-                        _streamLineBuf = '';
-                        return out;
-                    }
-
-                    // Hold until we have a complete line or hit the safety limit
-                    if (!_streamLineBuf.includes('\n') && _streamLineBuf.length < MAX_LINE_BUF) {
-                        return ''; // still accumulating
-                    }
-
-                    // Process complete lines
-                    const parts = _streamLineBuf.split('\n');
-                    _streamLineBuf = parts.pop() ?? '';
-                    const filtered = parts.map(filterCompleteLine);
-                    const out = filtered.join('\n');
-                    return out || (parts.length > 0 ? '\n' : '');
-                };
-                // Proactively uncap num_predict when a thinking model just read a large file.
-                // The next turn is likely a write_file or edit_file with inline content — the
-                // default 4096-token cap truncates the JSON mid-field, producing parse errors.
-                // Only applies to thinking models; non-thinking models rarely emit full file content inline.
-                if (_isThinkingModel && _numPredictOverride === undefined && _lastReadToolResultSize > 3000) {
-                    _numPredictOverride = -1;
-                    logInfo(`[agent] Proactively uncapping num_predict (-1): thinking model read ${_lastReadToolResultSize} chars, write turn likely`);
-                }
-                // 2.6: pre-execute read-only tool blocks as they complete mid-stream.
-                this._preExecBuf = '';
-                const onToken = (token: string) => {
-                    const t = streamFilter(token);
-                    if (t) { post({ type: 'token', text: t }); }
-                    // Accumulate raw tokens (pre-filter) to detect completed <tool> blocks.
-                    this._preExecBuf += token;
-                    const closeIdx = this._preExecBuf.lastIndexOf('</tool>');
-                    if (closeIdx !== -1) {
-                        const openIdx = this._preExecBuf.lastIndexOf('<tool>', closeIdx);
-                        if (openIdx !== -1) {
-                            const block = this._preExecBuf.slice(openIdx, closeIdx + 7);
-                            this._preExecBuf = this._preExecBuf.slice(0, openIdx);
-                            void this._preExecToolBlock(block);
-                        }
-                    }
-                    // Keep buffer bounded -- drop content before the last <tool> open tag.
-                    const lastOpen = this._preExecBuf.lastIndexOf('<tool>');
-                    if (lastOpen > 0) { this._preExecBuf = this._preExecBuf.slice(lastOpen); }
-                };
-                result = await streamChatRequest(
-                    effectiveModel,
-                    [{ role: 'system', content: systemContent }, ...this.history, ...(memoryNudgeMsg ? [memoryNudgeMsg] : []), ...(projectNudgeMsg ? [projectNudgeMsg] : []), ctxBudgetMsg],
-                    tools,
-                    onToken,
-                    this.stopRef,
-                    _numPredictOverride !== undefined ? { numPredict: _numPredictOverride } : undefined
-                );
-                _numPredictOverride = undefined; // reset after use
-                // Flush any remaining buffered content (e.g. last line with no trailing \n)
-                // Apply the same suppression logic before flushing.
-                if (_streamLineBuf) {
-                    const remaining = filterCompleteLine(_streamLineBuf);
-                    if (remaining) { post({ type: 'token', text: remaining }); }
-                    _streamLineBuf = '';
-                }
-            } catch (err) {
-                // â"€â"€ Auto-switch to text-mode on first 400 â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-                if (err instanceof ToolsNotSupportedError && this.toolMode === 'native') {
-                    this.toolMode = 'text';
-                    Agent.textModeModels.add(model);
-                    logInfo(`Model ${model} -> switching to text-mode (will be remembered)`);
-                    post({ type: 'streamEnd' });
-                    post({ type: 'removeLastAssistant' });
-                    // Only show notice on first discovery -- future sessions skip detection entirely
-                    post({ type: 'modeSwitch', mode: 'text', model });
-                    if (++this.modeSwitchRetries <= this.MAX_MODE_SWITCH_RETRIES) {
-                        turn--; // retry this turn in text mode
-                    }
-                    continue;
-                }
-
-                const msg = toErrorMessage(err);
-
-                // â"€â"€ Auto-retry on Ollama stream abort â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-                // Ollama emits a bare "aborted" error when the server-side stream is
-                // killed (model OOM, context overflow, or user-side stop). Treat it
-                // as a transient error and retry once with a shorter context nudge
-                // rather than surfacing it as a hard failure.
-                const isOllamaAbort = /^aborted$/i.test(msg.trim());
-                if (isOllamaAbort && this.autoRetryCount < 2) {
-                    this.autoRetryCount++;
-                    logWarn(`[agent] Ollama stream aborted (turn ${turn}, attempt ${this.autoRetryCount}) -- retrying with context nudge`);
-                    post({ type: 'streamEnd' });
-                    post({ type: 'removeLastAssistant' });
-                    this.history.push({ role: 'user', content: `[SYSTEM: The model stream was interrupted. Give a short direct response -- 1-2 sentences or one tool call. Do not enumerate. Do not list. Do not plan aloud.]` });
-                    turn--;
-                    continue;
-                }
-
-                // â"€â"€ Auto-retry on network unreachable (transient drop) â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-                // ENETUNREACH / ECONNREFUSED means Ollama went away briefly (e.g. host
-                // sleep/wake, Wi-Fi handoff). Wait up to 30s for it to come back, then
-                // retry the current turn transparently without surfacing the error.
-                const isNetworkDrop = /ENETUNREACH|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ECONNRESET|ECONNABORTED|ETIMEDOUT/i.test(msg);
-                if (isNetworkDrop && this.autoRetryCount < 3) {
-                    this.autoRetryCount++;
-                    const waitSecs = this.autoRetryCount * 10; // 10s, 20s, 30s
-                    logWarn(`[agent] Network drop (${msg}) -- waiting ${waitSecs}s then retrying (attempt ${this.autoRetryCount}/3)`);
-                    // Close the failed turn's partial bubble, then show a visible retry notification
-                    // in its own bubble. Without streamStart, the token would be silently dropped
-                    // because finalizeMessage sets currentMsgEl = null.
-                    post({ type: 'streamEnd' });
-                    post({ type: 'removeLastAssistant' });
-                    post({ type: 'streamStart' });
-                    post({ type: 'token', text: `⚠ Connection lost (${msg.split(':')[0]}) — retrying in ${waitSecs}s... (attempt ${this.autoRetryCount}/3)` });
-                    post({ type: 'streamEnd' });
-                    await new Promise(r => setTimeout(r, waitSecs * 1000));
-                    post({ type: 'removeLastAssistant' }); // remove the retry notification before the clean retry
-                    turn--; // retry this turn
-                    continue;
-                }
-
-                // â"€â"€ Auto-retry on timeout (model still loading) â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-                // Ollama times out if the model isn't loaded yet. Retry up to 3 times
-                // with increasing delays (5s, 10s, 15s) before surfacing the error.
-                if (/timed out/i.test(msg) && this.autoRetryCount < 3) {
-                    this.autoRetryCount++;
-                    const delayS = this.autoRetryCount * 5;
-                    logWarn(`[agent] Request timed out -- model may be loading, retrying in ${delayS}s (attempt ${this.autoRetryCount}/3)`);
-                    post({ type: 'streamEnd' });
-                    post({ type: 'removeLastAssistant' });
-                    post({ type: 'timeoutRetry', attempt: this.autoRetryCount, delayS });
-                    await new Promise(r => setTimeout(r, delayS * 1000));
-                    post({ type: 'removeLastAssistant' });
-                    turn--; // retry this turn
-                    continue;
-                }
-
-                logError(`Agent stream error (turn ${turn}): ${msg}`);
-                post({ type: 'error', text: this.friendlyError(msg) });
-                loopExhausted = false;
-                break;
-            }
 
             // â"€â"€ Mid-stream spiral abort recovery â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
             // If streamFilter aborted the stream early due to detected repetition spiral,
@@ -8164,6 +7937,280 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
      * The critic sees only the diff (removed/added lines), not the whole file,
      * to keep the call fast and focused.
      */
+    /**
+     * Phase 4.1a — Execute a single model call for one turn of the agent loop.
+     *
+     * Encapsulates: context-budget message, stream filtering, mid-stream spiral
+     * detection, pre-exec token accumulation, and all error handling (tool-mode
+     * switch, Ollama abort, network drop, timeout).
+     *
+     * Returns a discriminated union so the caller (the for-turn loop in run()) can
+     * decide loop control without inline try/catch or break/continue:
+     *   'ok'    — stream completed; result + updated numPredictOverride returned
+     *   'retry' — transient error or mode switch; adjust turn by turnDelta, continue
+     *   'break' — hard error; break out of the loop (loopExhausted already false)
+     */
+    private async _executeModelCall(params: {
+        effectiveModel: string;
+        systemContent: string;
+        tools: unknown[];
+        memoryNudgeMsg: OllamaMessage | null;
+        projectNudgeMsg: OllamaMessage | null;
+        contextStats: ContextStats;
+        isThinkingModel: boolean;
+        lastReadToolResultSize: number;
+        numPredictOverride: number | undefined;
+        turn: number;
+        model: string;
+        post: PostFn;
+    }): Promise<
+        | { signal: 'ok'; result: StreamResult; spiralAborted: boolean; numPredictOverride: number | undefined }
+        | { signal: 'retry'; turnDelta: number }
+        | { signal: 'break' }
+    > {
+        const { effectiveModel, systemContent, tools, memoryNudgeMsg, projectNudgeMsg,
+                contextStats, isThinkingModel, lastReadToolResultSize, turn, model, post } = params;
+        let { numPredictOverride } = params;
+
+        // ── Context budget nudge ──────────────────────────────────────────────
+        // Inject a synthetic system message each turn so the model always knows its
+        // remaining headroom and adjusts output size accordingly.
+        // Thresholds:   comfortable ≥30% remaining   ->  no special guidance
+        //               tight       15--30% remaining  ->  be concise
+        //               low         7--15% remaining   ->  chunk large tasks
+        //               critical    <7% remaining      ->  finish current step only
+        const remainingTokens = contextStats.modelLimit - contextStats.totalTokens;
+        const remainingPct = 100 - contextStats.usagePercentage;
+        let ctxBudgetNote: string;
+        if (remainingPct < 7) {
+            ctxBudgetNote = `[CONTEXT CRITICAL: ${Math.round(remainingPct)}% remaining (~${Math.round(remainingTokens / 1000)}k tokens). Finish the single tool call you are currently on, then stop and tell the user exactly what was completed and what still needs to be done, so they can say "keep going" to continue in a new context window.`;
+        } else if (remainingPct < 15) {
+            ctxBudgetNote = `[CONTEXT LOW: ${Math.round(remainingPct)}% remaining (~${Math.round(remainingTokens / 1000)}k tokens). If writing code, output ONE function or section at a time. After each chunk, stop and ask the user to confirm before continuing. Do not attempt to write an entire file in one response.]`;
+        } else if (remainingPct < 30) {
+            ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining. Continue the task normally — use search_files or offset+limit reads when possible to keep tool results small.]`;
+        } else if (contextStats.usagePercentage >= 50) {
+            ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining.]`;
+        } else {
+            ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining.]`;
+        }
+        // Use role:'user' not 'system' — some models (qwen3.8) reject system messages
+        // that appear anywhere other than position 0.
+        // Item 2.4: append a tool-choice bias note when context is tight
+        const toolBiasNote = buildToolBiasNote(remainingPct);
+        const ctxBudgetMsg: OllamaMessage = { role: 'user', content: `[SYSTEM: ${ctxBudgetNote}${toolBiasNote}]` };
+
+        post({ type: 'streamStart' });
+
+        let spiralAborted = false;
+        try {
+            // Strip leaked tool-call XML artifacts and model bad-habit headers from
+            // streamed tokens before they reach the webview. Uses a line buffer so
+            // full lines can be evaluated before display -- this is the only reliable
+            // way to suppress patterns like "🤔 Thought process\n" that arrive
+            // token-by-token and would otherwise appear before a newline is seen.
+            let _streamLineBuf = '';
+
+            // Safety threshold: if a line hasn't ended after 400 chars, flush it as-is
+            const MAX_LINE_BUF = 400;
+
+            const stripXmlArtifacts = _stripXmlArtifacts;
+            const filterCompleteLine = _filterCompleteLine;
+
+            // Does the current buffer look like the start of a suppressible single-line header?
+            const SUSPECT_PREFIX_RE = /^(?:[🤔💭✨]|#{1,3}\s*(?:Thought|Think|Analysis|Summary|Reasoning)|Let me know|Happy to help|Feel free to ask|Hope (?:this|that) helps)/i;
+
+            // Mid-stream spiral detector: accumulates visible content and aborts the stream
+            // early when it detects runaway repetition -- before thousands of garbage chars generate.
+            let _spiralBuf = '';
+            let _spiralCheckCounter = 0; // throttle: only run expensive checks every N tokens
+            let _inToolBlock = false; // track whether we're streaming inside a <tool>...</tool> block
+            let _toolOpenCount = 0;   // incremental counter -- avoids rescanning full buffer each token
+            let _toolCloseCount = 0;
+            const SPIRAL_CHECK_INTERVAL = 25; // check every 25 tokens (~150 chars) — reduce CPU during streaming
+            const checkSpiralMidStream = (text: string): boolean => {
+                if (spiralAborted) { return true; }
+                _spiralBuf += text;
+
+                // Track <tool> depth incrementally instead of rescanning the whole buffer.
+                if (text.includes('<tool>'))  { _toolOpenCount  += (text.match(/<tool>/g)  ?? []).length; }
+                if (text.includes('</tool>')) { _toolCloseCount += (text.match(/<\/tool>/g) ?? []).length; }
+                _inToolBlock = _toolOpenCount > _toolCloseCount;
+                if (_inToolBlock) { return false; }
+
+                // Wait for enough model-generated content before checking -- tool output
+                // echoed in the first ~2000 chars (esp. thinking tokens about SSH/JSON output)
+                // can contain repeated tokens and must not trigger abort.
+                if (_spiralBuf.length < 2000) { return false; }
+
+                // Throttle: run expensive checks only every SPIRAL_CHECK_INTERVAL tokens.
+                if ((++_spiralCheckCounter % SPIRAL_CHECK_INTERVAL) !== 0) { return false; }
+
+                // Check for inline repetition only in the tail -- avoids false-positives on
+                // tool-result data echoed near the start of the response.
+                const tail = _spiralBuf.slice(-600);
+                if (/(.{15,60})\1{5,}/.test(tail)) { spiralAborted = true; return true; }
+                // Check for line repetition: same line 5+ times in recent output (raised from 4
+                // to reduce false-positives on SSH/log/JSON output with naturally repeated structure).
+                const recentLines = _spiralBuf.slice(-1200).split('\n').map(l => l.trim()).filter(l => l.length > 15);
+                if (recentLines.length >= 8) {
+                    const freq: Record<string, number> = {};
+                    for (const l of recentLines) { freq[l] = (freq[l] ?? 0) + 1; }
+                    if (Object.values(freq).some(c => c >= 5)) { spiralAborted = true; return true; }
+                }
+                return false;
+            };
+
+            const streamFilter = (token: string): string => {
+                const t = stripXmlArtifacts(token);
+                if (!t) { return ''; }
+
+                // Mid-stream spiral abort: stop generation before garbage floods the chat
+                if (checkSpiralMidStream(t)) {
+                    spiralAborted = true;
+                    this.stopRef.stop = true;
+                    return '';
+                }
+
+                _streamLineBuf += t;
+
+                // Fast path: if not in a suppressed block and buffer doesn't look suspicious, emit immediately.
+                if (!SUSPECT_PREFIX_RE.test(_streamLineBuf)) {
+                    const out = _streamLineBuf;
+                    _streamLineBuf = '';
+                    return out;
+                }
+
+                // Hold until we have a complete line or hit the safety limit
+                if (!_streamLineBuf.includes('\n') && _streamLineBuf.length < MAX_LINE_BUF) {
+                    return ''; // still accumulating
+                }
+
+                // Process complete lines
+                const parts = _streamLineBuf.split('\n');
+                _streamLineBuf = parts.pop() ?? '';
+                const filtered = parts.map(filterCompleteLine);
+                const out = filtered.join('\n');
+                return out || (parts.length > 0 ? '\n' : '');
+            };
+            // Proactively uncap num_predict when a thinking model just read a large file.
+            // The next turn is likely a write_file or edit_file with inline content — the
+            // default 4096-token cap truncates the JSON mid-field, producing parse errors.
+            // Only applies to thinking models; non-thinking models rarely emit full file content inline.
+            if (isThinkingModel && numPredictOverride === undefined && lastReadToolResultSize > 3000) {
+                numPredictOverride = -1;
+                logInfo(`[agent] Proactively uncapping num_predict (-1): thinking model read ${lastReadToolResultSize} chars, write turn likely`);
+            }
+            // 2.6: pre-execute read-only tool blocks as they complete mid-stream.
+            this._preExecBuf = '';
+            const onToken = (token: string) => {
+                const t = streamFilter(token);
+                if (t) { post({ type: 'token', text: t }); }
+                // Accumulate raw tokens (pre-filter) to detect completed <tool> blocks.
+                this._preExecBuf += token;
+                const closeIdx = this._preExecBuf.lastIndexOf('</tool>');
+                if (closeIdx !== -1) {
+                    const openIdx = this._preExecBuf.lastIndexOf('<tool>', closeIdx);
+                    if (openIdx !== -1) {
+                        const block = this._preExecBuf.slice(openIdx, closeIdx + 7);
+                        this._preExecBuf = this._preExecBuf.slice(0, openIdx);
+                        void this._preExecToolBlock(block);
+                    }
+                }
+                // Keep buffer bounded -- drop content before the last <tool> open tag.
+                const lastOpen = this._preExecBuf.lastIndexOf('<tool>');
+                if (lastOpen > 0) { this._preExecBuf = this._preExecBuf.slice(lastOpen); }
+            };
+            const result = await streamChatRequest(
+                effectiveModel,
+                [{ role: 'system', content: systemContent }, ...this.history, ...(memoryNudgeMsg ? [memoryNudgeMsg] : []), ...(projectNudgeMsg ? [projectNudgeMsg] : []), ctxBudgetMsg],
+                tools,
+                onToken,
+                this.stopRef,
+                numPredictOverride !== undefined ? { numPredict: numPredictOverride } : undefined
+            );
+            numPredictOverride = undefined; // reset after use
+            // Flush any remaining buffered content (e.g. last line with no trailing \n)
+            // Apply the same suppression logic before flushing.
+            if (_streamLineBuf) {
+                const remaining = filterCompleteLine(_streamLineBuf);
+                if (remaining) { post({ type: 'token', text: remaining }); }
+                _streamLineBuf = '';
+            }
+            return { signal: 'ok', result, spiralAborted, numPredictOverride };
+        } catch (err) {
+            // ── Auto-switch to text-mode on first 400 ────────────────────────
+            if (err instanceof ToolsNotSupportedError && this.toolMode === 'native') {
+                this.toolMode = 'text';
+                Agent.textModeModels.add(model);
+                logInfo(`Model ${model} -> switching to text-mode (will be remembered)`);
+                post({ type: 'streamEnd' });
+                post({ type: 'removeLastAssistant' });
+                // Only show notice on first discovery -- future sessions skip detection entirely
+                post({ type: 'modeSwitch', mode: 'text', model });
+                const turnDelta = (++this.modeSwitchRetries <= this.MAX_MODE_SWITCH_RETRIES) ? -1 : 0;
+                return { signal: 'retry', turnDelta };
+            }
+
+            const msg = toErrorMessage(err);
+
+            // ── Auto-retry on Ollama stream abort ────────────────────────────
+            // Ollama emits a bare "aborted" error when the server-side stream is
+            // killed (model OOM, context overflow, or user-side stop). Treat it
+            // as a transient error and retry once with a shorter context nudge
+            // rather than surfacing it as a hard failure.
+            const isOllamaAbort = /^aborted$/i.test(msg.trim());
+            if (isOllamaAbort && this.autoRetryCount < 2) {
+                this.autoRetryCount++;
+                logWarn(`[agent] Ollama stream aborted (turn ${turn}, attempt ${this.autoRetryCount}) -- retrying with context nudge`);
+                post({ type: 'streamEnd' });
+                post({ type: 'removeLastAssistant' });
+                this.history.push({ role: 'user', content: `[SYSTEM: The model stream was interrupted. Give a short direct response -- 1-2 sentences or one tool call. Do not enumerate. Do not list. Do not plan aloud.]` });
+                return { signal: 'retry', turnDelta: -1 };
+            }
+
+            // ── Auto-retry on network unreachable (transient drop) ───────────
+            // ENETUNREACH / ECONNREFUSED means Ollama went away briefly (e.g. host
+            // sleep/wake, Wi-Fi handoff). Wait up to 30s for it to come back, then
+            // retry the current turn transparently without surfacing the error.
+            const isNetworkDrop = /ENETUNREACH|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ECONNRESET|ECONNABORTED|ETIMEDOUT/i.test(msg);
+            if (isNetworkDrop && this.autoRetryCount < 3) {
+                this.autoRetryCount++;
+                const waitSecs = this.autoRetryCount * 10; // 10s, 20s, 30s
+                logWarn(`[agent] Network drop (${msg}) -- waiting ${waitSecs}s then retrying (attempt ${this.autoRetryCount}/3)`);
+                // Close the failed turn's partial bubble, then show a visible retry notification
+                // in its own bubble. Without streamStart, the token would be silently dropped
+                // because finalizeMessage sets currentMsgEl = null.
+                post({ type: 'streamEnd' });
+                post({ type: 'removeLastAssistant' });
+                post({ type: 'streamStart' });
+                post({ type: 'token', text: `⚠ Connection lost (${msg.split(':')[0]}) — retrying in ${waitSecs}s... (attempt ${this.autoRetryCount}/3)` });
+                post({ type: 'streamEnd' });
+                await new Promise(r => setTimeout(r, waitSecs * 1000));
+                post({ type: 'removeLastAssistant' }); // remove the retry notification before the clean retry
+                return { signal: 'retry', turnDelta: -1 };
+            }
+
+            // ── Auto-retry on timeout (model still loading) ──────────────────
+            // Ollama times out if the model isn't loaded yet. Retry up to 3 times
+            // with increasing delays (5s, 10s, 15s) before surfacing the error.
+            if (/timed out/i.test(msg) && this.autoRetryCount < 3) {
+                this.autoRetryCount++;
+                const delayS = this.autoRetryCount * 5;
+                logWarn(`[agent] Request timed out -- model may be loading, retrying in ${delayS}s (attempt ${this.autoRetryCount}/3)`);
+                post({ type: 'streamEnd' });
+                post({ type: 'removeLastAssistant' });
+                post({ type: 'timeoutRetry', attempt: this.autoRetryCount, delayS });
+                await new Promise(r => setTimeout(r, delayS * 1000));
+                post({ type: 'removeLastAssistant' });
+                return { signal: 'retry', turnDelta: -1 };
+            }
+
+            logError(`Agent stream error (turn ${turn}): ${msg}`);
+            post({ type: 'error', text: this.friendlyError(msg) });
+            return { signal: 'break' };
+        }
+    }
+
     /**
      * Stall handler: model thought but emitted nothing (think-only) or produced
      * no output at all (empty). Nudge the model to act.
