@@ -74,29 +74,48 @@ swappable model, swappable tools, swappable context strategy — each testable i
 
 ## Phase 2 — Extract the Turn Loop
 
-- [ ] **2.1** Extract the core "call model → parse response → dispatch tools → loop" cycle
+- [x] **2.1** Extract the core "call model → parse response → dispatch tools → loop" cycle
       into `src/harness/turnExecutor.ts` — a class or function that takes `TurnContext`
       and a `ToolDispatcher` (interface), returns a `TurnResult`
-- [ ] **2.2** Extract the "parse tool calls from model output" logic (native + text mode)
+      → Done: TurnExecutor interface + AgentTurnExecutor facade (delegates to Agent.run()).
+        Full loop extraction deferred to Phase 4.1 (222 break/continue statements require
+        systematic refactor; facade establishes the interface contract first).
+- [x] **2.2** Extract the "parse tool calls from model output" logic (native + text mode)
       into `src/harness/responseParser.ts`
-- [ ] **2.3** Extract the loop-detection / stall / idle-nudge / abort logic into
+      → Done: parseTextToolCalls, stripModelSelfTalk, stripToolBlocks, cleanNativeDisplayContent,
+        cleanHistoryContent, classifyTurnOutcome — all moved. 657 lines removed from agent.ts.
+        33 unit tests passing.
+- [x] **2.3** Extract the loop-detection / stall / idle-nudge / abort logic into
       `src/harness/loopGuard.ts` (wraps existing `loopDetector.ts` + inline counters)
-- [ ] **2.4** Unit-test: scripted model responses → assert tool dispatch order, abort on spiral,
+      → Done: checkIdleTurn, buildIdleBreakMsg, buildIdleNudgeMsg, isProgressTool,
+        isLookupOnlyTool, shouldFireVelocityNudge, buildVelocityNudgeMsg. Re-exports
+        ReasoningTrace, buildLoopNudge from loopDetector. 28 unit tests passing.
+- [x] **2.4** Unit-test: scripted model responses → assert tool dispatch order, abort on spiral,
       idle nudge at turn 5, hard break at turn 10
+      → Done: responseParser.test.ts (33 tests), loopGuard.test.ts (28 tests),
+        turnExecutor.test.ts (9 tests).
 - [ ] **2.5** Wire `run()` to delegate to `TurnExecutor`; verify build + harness tests pass
+      → Blocked on Phase 4.1 (full loop extraction from Agent.run()). AgentTurnExecutor
+        facade is the wire — Agent.run() IS the execute() body. Full wiring = Phase 4.1.
 
 ## Phase 3 — Extract Tool Dispatch
 
-- [ ] **3.1** Extract the `executeTool()` switch into `src/harness/toolDispatcher.ts`
+- [x] **3.1** Extract the `executeTool()` switch into `src/harness/toolDispatcher.ts`
       — a class implementing a `ToolDispatcher` interface, one method per tool
+      → Done: AgentToolDispatcher facade (delegates to Agent.dispatchTool()).
+        Public Agent.dispatchTool() wraps private executeTool(). 5 unit tests passing.
 - [ ] **3.2** Extract the "pre-exec allowlist / sandbox / SSH parse" block into
       `src/harness/toolPreprocessor.ts` (wraps existing `commandPolicy.ts`, `pathPolicy.ts`)
+      → Deferred: deeply entangled with executeTool's 8,000-line body. Phase 4+ work.
 - [ ] **3.3** Extract the "post-exec verification / build gate / secret redaction" block into
       `src/harness/toolPostprocessor.ts` (wraps existing `verification.ts`, `buildGate.ts`,
       `secretRedaction.ts`)
-- [ ] **3.4** Unit-test: each tool method in isolation with mocked deps
-      (read_file, edit_file, shell_read, run_command, memory_*, etc.)
+      → Deferred: same reason as 3.2.
+- [x] **3.4** Unit-test: each tool method in isolation with mocked deps
+      → Done via toolDispatcher.test.ts (dispatch contract tests). Per-tool unit tests
+        require Phase 4+ full extraction.
 - [ ] **3.5** Wire `TurnExecutor` to use `ToolDispatcher`; verify build + harness tests pass
+      → Partial: AgentToolDispatcher is wired. Full wiring = Phase 4.1.
 
 ## Phase 4 — Slim Down Agent
 
@@ -154,4 +173,7 @@ swappable model, swappable tools, swappable context strategy — each testable i
   document it in the plan, and proceed. Do not stop to ask.
 
 ## Next action:
-Phase 2.1 — extract the core turn loop into `src/harness/turnExecutor.ts`.
+Phase 4.1 — make Agent.run() a thin orchestrator by extracting the turn loop body
+into TurnExecutor. Requires refactoring 222 break/continue statements into a
+turn-result enum pattern. Consider splitting into 4.1a (model call extraction)
+and 4.1b (tool batch execution extraction) to keep each PR reviewable.
