@@ -43,6 +43,7 @@ import { readTerminal as _readTerminal, getDiagnostics as _getDiagnostics, synta
 import { buildMemoryNudge as _buildMemoryNudge, buildOrientationAnchor as _buildOrientationAnchor } from './memoryNudge';
 import { findFileByName as _findFileByName, findEditCandidates as _findEditCandidates } from './preEdit';
 import { assembleContext, AssembledContext } from './harness/contextAssembler';
+import { parseTextToolCalls, stripModelSelfTalk, stripToolBlocks, cleanNativeDisplayContent, cleanHistoryContent, classifyTurnOutcome } from './harness/responseParser';
 import type { TurnContext, AgentLimits, LoopState, ServiceDeps } from './harness/types';
 
 // â"€â"€ Tool definitions
@@ -878,665 +879,8 @@ export const TOOL_CONTEXT_COST: Record<string, ToolContextCost> = {
 // toolCallDigest and stableStringify are imported from './agentLoop' (line 36)
 
 
-/** Pre-compiled: JSON inside markdown code blocks — ```json\n{...}\n``` */
-const CODE_BLOCK_JSON_RE = /```(?:json)?\s*\n?\s*(\{[\s\S]*?\})\s*\n?```/gi;
-
-/** Parse <tool>...</tool> blocks, raw JSON, or JSON in markdown code blocks from text-mode model output. */
-function parseTextToolCalls(text: string): OllamaToolCall[] {
-    const calls: OllamaToolCall[] = [];
-    const seenIds = new Set<string>(); // Prevent duplicates
-    
-    // Helper to add a parsed tool call
-    const addCall = (parsed: { name?: string; arguments?: Record<string, unknown>; [key: string]: unknown }, source: string) => {
-        if (!parsed.name || typeof parsed.name !== 'string') return;
-        
-        let args: Record<string, unknown>;
-        if (parsed.arguments !== undefined) {
-            // Some models return arguments as a JSON string rather than a parsed object.
-            // Parse it here so the rest of the pipeline always gets an object.
-            if (typeof parsed.arguments === 'string') {
-                try { args = JSON.parse(parsed.arguments as unknown as string); }
-                catch { args = {}; }
-            } else {
-                args = parsed.arguments;
-            }
-        } else {
-            const { name, ...rest } = parsed;
-            args = rest as Record<string, unknown>;
-        }
-
-        // Recover degenerate args: model sometimes emits one key whose value contains
-        // the rest of the args as an embedded JSON string, e.g.:
-        //   { "offset": "520, \"limit\": 130, \"path\": \"src/bot.js\"}" }
-        // Detect this by checking if any single string arg value looks like it starts
-        // with a number or string followed by ", \"key\": " and try to re-parse the
-        // whole thing as a proper JSON object.
-        if (Object.keys(args).length === 1) {
-            const [soleKey, soleVal] = Object.entries(args)[0];
-            if (typeof soleVal === 'string' && /,\s*"/.test(soleVal)) {
-                try {
-                    const reconstructed = JSON.parse(`{"${soleKey}": ${/^\d/.test(soleVal.trim()) ? soleVal.trim().replace(/^(\d+),/, '$1,') : `"${soleVal}"`}}`);
-                    if (Object.keys(reconstructed).length > 1) { args = reconstructed; }
-                } catch {
-                    // Try wrapping the sole value as the start of a JSON object
-                    try {
-                        const attempt = JSON.parse(`{${JSON.stringify(soleKey)}: ${soleVal.replace(/\\"/g, '"').replace(/}$/, '')}}`);
-                        if (attempt && typeof attempt === 'object') { args = attempt; }
-                    } catch { /* leave args as-is */ }
-                }
-            }
-        }
-        // Also recover when a numeric arg (offset/limit) was parsed as a string containing the rest
-        for (const key of ['offset', 'limit', 'path']) {
-            if (typeof args[key] === 'string') {
-                const val = (args[key] as string).trim();
-                // If it looks like "520, \"limit\": 130, \"path\": \"src/bot.js\"}"
-                if (/,\s*"/.test(val)) {
-                    try {
-                        const recovered = JSON.parse(`{${JSON.stringify(key)}: ${val.endsWith('}') ? val : val + '}'}`.replace(/,\s*"(\w+)":\s*/g, ', "$1": '));
-                        if (recovered && typeof recovered === 'object') { args = { ...args, ...recovered }; }
-                    } catch { /* leave as-is */ }
-                }
-                // Coerce numeric string args to numbers
-                if ((key === 'offset' || key === 'limit') && /^\d+$/.test(val)) {
-                    args = { ...args, [key]: parseInt(val, 10) };
-                }
-            }
-        }
-
-        // Double-JSON unwrap for command arg: model sometimes emits command as a stringified
-        // JSON object, e.g. command='{"command": "ssh user@host ..."}'. Bash then receives
-        // '{command:' as a literal string and fails with "command not found".
-        // Unwrap here (before executeTool) so it's fixed for all execution paths.
-        if (typeof args.command === 'string' && (args.command as string).trimStart().startsWith('{')) {
-            const rawCmd = args.command as string;
-            let unwrapped = '';
-            // Try 1: direct JSON parse
-            try {
-                const inner = JSON.parse(rawCmd);
-                unwrapped = String(inner.command ?? inner.cmd ?? '');
-            } catch {
-                // Try 2: strip trailing extra braces and re-parse (model emits '{"command":"..."}}'  with extra })
-                try {
-                    const stripped = rawCmd.replace(/\}+$/, '}');
-                    const inner = JSON.parse(stripped);
-                    unwrapped = String(inner.command ?? inner.cmd ?? '');
-                } catch {
-                    // Try 3: regex extraction — pull the value of "command" or "cmd" key directly
-                    const m = rawCmd.match(/"(?:command|cmd)"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-                    if (m) { unwrapped = m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\'); }
-                }
-            }
-            if (unwrapped) {
-                logWarn(`[addCall] Double-JSON unwrap: extracted command from stringified args`);
-                args = { ...args, command: unwrapped };
-            }
-        }
-        // Also unwrap when command is an object (XML parser parsed the JSON value into an object)
-        if (args.command !== null && typeof args.command === 'object') {
-            const inner = args.command as Record<string, unknown>;
-            const unwrapped = String(inner.command ?? inner.cmd ?? '');
-            if (unwrapped) {
-                logWarn(`[addCall] Object-command unwrap: extracted command from nested object arg`);
-                args = { ...args, command: unwrapped };
-            }
-        }
-
-        // Collapsed write_file/edit_file repair: model sometimes stuffs both path and content
-        // into the path arg as a JSON fragment, e.g.:
-        //   path = '"SETUP.md", "content": "# heading\n..."'
-        //   path = '"src/foo.py", "old_string": "...", "new_string": "..."'
-        // Detect this by looking for ", "content": or ", "old_string": in the path value.
-        if (typeof args.path === 'string' && /,\s*\\?"(?:content|old_string|new_string|offset|limit)"/.test(args.path as string)) {
-            try {
-                // Strip leading/trailing whitespace and try to parse as a JSON object
-                const fragment = (args.path as string).trim();
-                const jsonStr = fragment.startsWith('{') ? fragment : `{${JSON.stringify('path')}: ${fragment.startsWith('"') ? fragment : `"${fragment}"`}}`;
-                const repaired = JSON.parse(jsonStr.endsWith('}') ? jsonStr : jsonStr + '}');
-                if (repaired && typeof repaired === 'object' && ('path' in repaired || 'content' in repaired || 'old_string' in repaired)) {
-                    logWarn(`[addCall] Repaired collapsed write/edit args from path fragment`);
-                    args = { ...args, ...repaired };
-                }
-            } catch {
-                // Try stripping the leading quote and re-parsing
-                try {
-                    let fragment = (args.path as string).trim();
-                    if (fragment.startsWith('"')) { fragment = fragment.slice(1); }
-                    const jsonStr = `{"path": ${fragment.startsWith('"') ? fragment : `"${fragment}`}`;
-                    const repaired = JSON.parse(jsonStr.endsWith('}') ? jsonStr : jsonStr + '"}');
-                    if (repaired && typeof repaired === 'object' && 'path' in repaired) {
-                        logWarn(`[addCall] Repaired collapsed write/edit args (strip-quote method)`);
-                        args = { ...args, ...repaired };
-                    }
-                } catch { /* leave as-is */ }
-            }
-        }
-
-        // Sanitize path arg: qwen3 sometimes emits "path": "\"README.md\""
-        // (escaped quotes inside the JSON string value). Strip any surrounding
-        // literal quote chars that survive JSON parsing so tools get a clean path.
-        if (typeof args.path === 'string') {
-            let p = args.path.trim();
-            // Handle \" form (escaped quotes still in the string after JSON.parse)
-            if (p.startsWith('\\"') && p.endsWith('\\"')) { p = p.slice(2, -2).trim(); }
-            // Handle plain surrounding single or double quotes
-            if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) { p = p.slice(1, -1).trim(); }
-            // Discard path values that look like narration (contain spaces and no valid path chars).
-            // These are model reasoning sentences that leaked into the path argument, e.g.
-            // "Let me read the auth.py" or "From the auth.py". A real path never has spaces
-            // unless it's quoted (handled above). If it has spaces, clear it so the
-            // missing-arg recovery or workspace listing fires instead of the wrong path.
-            if (p.includes(' ') && !p.startsWith('/') && !p.match(/^[A-Za-z]:\\/)) {
-                logWarn(`[parseTextToolCalls] Discarding narration path: "${p.slice(0, 60)}"`);
-                p = '';
-            }
-            if (p) { args = { ...args, path: p }; }
-            else { const { path: _p, ...rest2 } = args; args = rest2; }
-        }
-
-        const callId = `${parsed.name}_${JSON.stringify(args)}`;
-        if (!seenIds.has(callId)) {
-            seenIds.add(callId);
-            logInfo(`[parseTextToolCalls] Found ${source} tool call: ${parsed.name}`);
-            calls.push({
-                function: {
-                    name: parsed.name,
-                    arguments: args,
-                },
-            });
-        }
-    };
-    
-    // Handle <tooltoolname>...</tooltoolname><toolarguments>{...}</toolarguments> format.
-    // Some models emit tool name and arguments in separate XML tags, with underscores stripped
-    // from tool names (e.g. "runcommand" instead of "run_command").
-    {
-        const TOOL_NAME_RE = /<tooltoolname>([\s\S]*?)<\/tooltoolname>\s*<toolarguments>([\s\S]*?)<\/toolarguments>/gi;
-        // Map underscore-stripped names back to canonical tool names
-        const KNOWN_TOOLS = new Set(TOOL_DEFINITIONS.map((t: { function: { name: string } }) => t.function.name));
-        const normalizeToolName = (raw: string): string => {
-            const lower = raw.toLowerCase().replace(/[-_\s]/g, '');
-            for (const t of KNOWN_TOOLS) {
-                if (t.replace(/_/g, '') === lower) return t;
-            }
-            return raw; // return as-is if not matched
-        };
-        let m: RegExpExecArray | null;
-        while ((m = TOOL_NAME_RE.exec(text)) !== null) {
-            const rawName = m[1].trim();
-            const toolName = normalizeToolName(rawName);
-            const argsStr = m[2].trim();
-            try {
-                const args = JSON.parse(argsStr);
-                addCall({ name: toolName, arguments: args }, '<tooltoolname>');
-            } catch { /* malformed — skip */ }
-        }
-    }
-
-    // Handle <tooljson>...</tool_json> format (Qwen3 drift variant).
-    // The open tag is <tooljson> and the close tag is </tool_json> (mismatched by design).
-    // Content is {"name": "...", "arguments": {...}} — same shape as our addCall input.
-    {
-        const OPEN  = '<tooljson>';
-        const CLOSE = '</tool_json>';
-        let p = 0;
-        while (p < text.length) {
-            const start = text.indexOf(OPEN, p);
-            if (start === -1) break;
-            const jsonStart = start + OPEN.length;
-            // Accept either the proper close tag or end-of-string
-            const closeIdx = text.indexOf(CLOSE, jsonStart);
-            const jsonStr = (closeIdx === -1 ? text.slice(jsonStart) : text.slice(jsonStart, closeIdx)).trim();
-            try {
-                const parsed = JSON.parse(jsonStr);
-                if (parsed && typeof parsed.name === 'string') {
-                    addCall(parsed, '<tooljson>');
-                }
-            } catch { /* malformed — skip */ }
-            p = closeIdx === -1 ? text.length : closeIdx + CLOSE.length;
-        }
-    }
-
-    // Try <tool>...</tool> format first (also handle malformed <tool>...<tool>)
-    // Use bracket counting for robust JSON extraction.
-    // Also handle models that emit <tool{...} with no closing > before the brace
-    // (e.g. qwen3 sometimes produces "<tool{"name":...}" instead of "<tool>{"name":...}</tool>").
-    let pos = 0;
-    while (pos < text.length) {
-        const toolStartA = text.indexOf('<tool>', pos);   // normal: <tool>{...}</tool>
-        const toolStartB = text.indexOf('<tool{', pos);   // malformed: <tool{...}
-        // Pick whichever comes first; -1 means absent
-        const toolStart = toolStartA === -1 ? toolStartB
-                        : toolStartB === -1 ? toolStartA
-                        : Math.min(toolStartA, toolStartB);
-        if (toolStart === -1) break;
-
-        // jsonStart: skip past '<tool>' (6 chars) or '<tool' (5 chars, brace is the JSON start)
-        const isMalformed = text[toolStart + 5] === '{';
-        const jsonStart = toolStart + (isMalformed ? 5 : 6); // '<tool' vs '<tool>'
-        let jsonEnd = jsonStart;
-        let braceCount = 0;
-        let inString = false;
-        let escapeNext = false;
-        let foundJson = false;
-        
-        // Find matching closing brace using bracket counting
-        for (let i = jsonStart; i < text.length; i++) {
-            const char = text[i];
-            
-            if (escapeNext) {
-                escapeNext = false;
-                continue;
-            }
-            
-            if (char === '\\') {
-                escapeNext = true;
-                continue;
-            }
-            
-            if (char === '"') {
-                inString = !inString;
-                continue;
-            }
-            
-            if (!inString) {
-                if (char === '{') {
-                    braceCount++;
-                    foundJson = true;
-                } else if (char === '}') {
-                    braceCount--;
-                    if (braceCount === 0 && foundJson) {
-                        jsonEnd = i + 1;
-                        break;
-                    }
-                }
-            }
-        }
-        
-        if (foundJson && braceCount === 0) {
-            const jsonStr = text.slice(jsonStart, jsonEnd).trim();
-            try {
-                const parsed = JSON.parse(jsonStr);
-                addCall(parsed, 'XML');
-            } catch (e) {
-                // Model may emit unescaped content (e.g. Python triple-quotes, raw newlines, Windows backslashes).
-                // Try simple backslash-escape fix first (handles "dir /s /b services\*.py" type commands).
-                let parsed: { name?: string; arguments?: Record<string, unknown> } | null = null;
-                try {
-                    // Replace unescaped backslashes inside string values: \ not followed by valid JSON escape char
-                    const escaped = jsonStr.replace(/\\(?!["\\/bfnrtu])/g, '\\\\');
-                    parsed = JSON.parse(escaped);
-                    addCall(parsed!, 'XML (backslash-escaped)');
-                } catch {
-                    // Try escaping raw newlines/tabs inside JSON string values (common when model writes
-                    // large new_string values containing code with literal newlines).
-                    // Use character-by-character fix to avoid regex catastrophe on 40KB payloads.
-                    try {
-                        const fixedStr = fixRawNewlinesInJson(jsonStr);
-                        parsed = JSON.parse(fixedStr);
-                        addCall(parsed!, 'XML (newline-escaped)');
-                    } catch {
-                        // Last resort for large edit_file calls: extract fields directly without full JSON parse.
-                        // Handles cases where new_string contains code with truly unescapable content.
-                        if (jsonStr.includes('"edit_file"') || jsonStr.includes('"edit_file_at_line"')) {
-                            const directExtract = extractEditFileArgs(jsonStr);
-                            if (directExtract) {
-                                addCall(directExtract, 'XML (direct-extract)');
-                            } else {
-                                logWarn(`[parseTextToolCalls] Failed to extract edit_file args: ${jsonStr.slice(0, 100)}`);
-                            }
-                        } else {
-                            // Fall back to full repair for more complex cases.
-                            // For write_file, the brace-counter may have exited early due to unescaped "
-                            // in Python f-strings inside the content value. Pass the full <tool>...</tool>
-                            // block to repairToolJson so it can use </tool> as the end boundary.
-                            const toolEnd = text.indexOf('</tool>', jsonStart);
-                            const fullRaw = toolEnd !== -1
-                                ? text.slice(jsonStart, toolEnd)
-                                : jsonStr;
-                            const repaired = repairToolJson(fullRaw.includes('"write_file"') ? fullRaw : jsonStr);
-                            if (repaired) {
-                                try {
-                                    const reparsed = JSON.parse(repaired);
-                                    addCall(reparsed, 'XML (repaired)');
-                                } catch {
-                                    logWarn(`[parseTextToolCalls] Failed to parse XML JSON (even after repair): ${jsonStr.slice(0, 100)}`);
-                                }
-                            } else {
-                                logWarn(`[parseTextToolCalls] Failed to parse XML JSON: ${jsonStr.slice(0, 100)}`);
-                            }
-                        }
-                    }
-                }
-            }
-            pos = jsonEnd;
-        } else {
-            // Brace counting failed — JSON string not closed. This happens when Qwen emits
-            // mixed-format output like: <tool>{"name":"run_command","arguments":{"command":"ssh ... </parameter></function></tool_call>
-            // Also happens when write_file content contains unescaped quotes in Python f-strings
-            // which fool the inString tracker and cause early exit with braceCount !== 0.
-            // Try to recover using </tool>, </tool_call>, </function>, or </parameter> as end boundaries.
-            const altEnds = ['</tool>', '</tool_call>', '</function>', '</parameter>'].map(t => text.indexOf(t, jsonStart)).filter(i => i !== -1);
-            if (altEnds.length > 0) {
-                const altEnd = Math.min(...altEnds);
-                const raw = text.slice(jsonStart, altEnd).trim();
-                const repaired = repairToolJson(raw);
-                if (repaired) {
-                    try {
-                        const reparsed = JSON.parse(repaired);
-                        addCall(reparsed, 'XML (tool_call-boundary repair)');
-                        pos = altEnd;
-                    } catch {
-                        pos = toolStart + 6;
-                    }
-                } else {
-                    pos = toolStart + 6;
-                }
-            } else {
-                pos = toolStart + 6;
-            }
-        }
-    }
-
-    // Try JSON inside markdown code blocks: ```json\n{...}\n```
-    if (calls.length === 0) {
-        CODE_BLOCK_JSON_RE.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = CODE_BLOCK_JSON_RE.exec(text)) !== null) {
-            try {
-                const parsed = JSON.parse(match[1]);
-                addCall(parsed, 'markdown code block');
-            } catch { /* not valid JSON */ }
-        }
-    }
-    
-    // Try raw JSON format: {"name": "...", "arguments": {...}} -- may span multiple lines
-    if (calls.length === 0) {
-        // First try single-line JSON
-        const lines = text.split('\n');
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed.startsWith('{') && trimmed.includes('"name"')) {
-                try {
-                    const parsed = JSON.parse(trimmed);
-                    addCall(parsed, 'raw JSON (single line)');
-                } catch { /* not valid JSON */ }
-            }
-        }
-        
-        // If no single-line JSON found, try to find multi-line JSON object
-        if (calls.length === 0) {
-            // Look for a JSON object that contains "name" field
-            const jsonMatch = text.match(/\{[\s\S]*"name"\s*:\s*"[^"]+"[\s\S]*?\}/g);
-            if (jsonMatch) {
-                for (const match of jsonMatch) {
-                    try {
-                        const parsed = JSON.parse(match);
-                        addCall(parsed, 'raw JSON (multi-line)');
-                    } catch { /* not valid JSON */ }
-                }
-            }
-        }
-        
-        if (calls.length === 0) {
-            logWarn(`[parseTextToolCalls] No tool calls found in text. First 200 chars: ${text.slice(0, 200)}`);
-        }
-    }
-    
-    // Handle <function=toolname> <parameter=key> value </parameter> ... </function> format.
-    // Some models (e.g. qwen3 drifting) emit this OpenAI-style function call format.
-    if (calls.length === 0) {
-        const FUNC_RE = /<function=(\w+)>([\s\S]*?)<\/function>/gi;
-        const PARAM_RE = /<parameter=(\w+)>([\s\S]*?)<\/parameter>/gi;
-        let fm: RegExpExecArray | null;
-        while ((fm = FUNC_RE.exec(text)) !== null) {
-            const toolName = fm[1];
-            const body = fm[2];
-            const args: Record<string, unknown> = {};
-            let pm: RegExpExecArray | null;
-            PARAM_RE.lastIndex = 0;
-            while ((pm = PARAM_RE.exec(body)) !== null) {
-                const key = pm[1];
-                const val = pm[2].trim();
-                // Try to parse as JSON, fall back to raw string
-                try { args[key] = JSON.parse(val); } catch { args[key] = val; }
-            }
-            addCall({ name: toolName, arguments: args }, '<function=> format');
-        }
-        if (calls.length > 0) {
-            logInfo(`[parseTextToolCalls] Recovered ${calls.length} tool call(s) from <function=> format`);
-        }
-    }
-
-    // Last resort: detect bare "tool_name {json_args}" or "tool_name {"key": ...}" lines
-    // This catches when the model writes e.g. `run_command {"command": "mkdir app/routes"}` as plain text
-    if (calls.length === 0) {
-        const KNOWN_TOOL_NAMES = new Set(TOOL_DEFINITIONS.map(t => (t as { function: { name: string } }).function.name));
-        const lines = text.split('\n');
-        for (const line of lines) {
-            const trimmed = line.trim();
-            // Match: tool_name {json...} or tool_name({json...})
-            const bareMatch = trimmed.match(/^(\w+)\s*\(?\s*(\{.+\})\s*\)?$/);
-            if (bareMatch) {
-                const [, toolName, jsonStr] = bareMatch;
-                if (KNOWN_TOOL_NAMES.has(toolName)) {
-                    try {
-                        const args = JSON.parse(jsonStr);
-                        addCall({ name: toolName, arguments: args }, 'bare tool name');
-                    } catch { /* not valid JSON */ }
-                }
-            }
-        }
-        if (calls.length > 0) {
-            logInfo(`[parseTextToolCalls] Recovered ${calls.length} tool call(s) from bare tool_name format`);
-        }
-    }
-
-    // Last-last resort: detect "tool_name\n```[lang]\ncommand\n```" pattern.
-    // The model writes the tool name on one line, then a fenced block with a shell command.
-    // e.g.:  shell_read\n```shell\ndir /s /b *thermal*\n```
-    // e.g.:  find_files\n```\n*thermal*\n```
-    if (calls.length === 0) {
-        const KNOWN_TOOL_NAMES = new Set(TOOL_DEFINITIONS.map(t => (t as { function: { name: string } }).function.name));
-        // Match: optional_text TOOL_NAME optional_text newline ``` optional_lang newline CONTENT newline ```
-        const fencedCommandRegex = /\b(\w+)\b[^\n]*\n```[a-z]*\n([\s\S]*?)```/gi;
-        let fm: RegExpExecArray | null;
-        while ((fm = fencedCommandRegex.exec(text)) !== null) {
-            const toolName = fm[1].trim();
-            const commandContent = fm[2].trim();
-            if (!KNOWN_TOOL_NAMES.has(toolName) || !commandContent) { continue; }
-
-            // Map fenced content to the right argument based on tool name
-            let args: Record<string, unknown>;
-            if (toolName === 'shell_read' || toolName === 'run_command') {
-                args = { command: commandContent };
-            } else if (toolName === 'edit_file') {
-                // edit_file fenced block isn't reliably parseable -- skip, it needs old_string/new_string
-                continue;
-            } else {
-                // Generic: try to parse as JSON, else use as first string arg
-                try { args = JSON.parse(commandContent); }
-                catch { args = { input: commandContent }; }
-            }
-            addCall({ name: toolName, arguments: args }, 'fenced-block tool call');
-        }
-        if (calls.length > 0) {
-            logInfo(`[parseTextToolCalls] Recovered ${calls.length} tool call(s) from fenced-block tool_name format`);
-        }
-    }
-
-    return calls;
-}
-
-/** Remove <tool>...</tool> blocks, raw JSON tool calls, and markdown code blocks with tool calls from content. */
-/**
- * Strip model self-talk that leaks into visible output.
- *
- * Some models (Gemma4, Llama3, etc.) emit a reasoning preamble before the real
- * answer, then repeat the answer under a "Final Answer:" label. This function:
- *  1. If "Final Answer:" appears, keeps only the text after its last occurrence.
- *  2. Strips leading self-talk paragraphs (model narrating its own reasoning).
- */
-function stripModelSelfTalk(text: string): string {
-    if (!text) { return text; }
-
-    // 1. "Final Answer:" splitter -- keep only what follows the last marker.
-    //    Handles "Final Answer:", "**Final Answer:**", "## Final Answer", etc.
-    const finalAnswerRe = /(?:^|\n)\s*(?:\*{0,2}#{0,3}\s*)?final\s+answer[:\s*]*/gi;
-    let lastMatch: RegExpExecArray | null = null;
-    let m: RegExpExecArray | null;
-    while ((m = finalAnswerRe.exec(text)) !== null) { lastMatch = m; }
-    if (lastMatch) {
-        const afterMarker = text.slice(lastMatch.index + lastMatch[0].length).trim();
-        if (afterMarker.length > 0) { return afterMarker; }
-    }
-
-    // 2. Strip leading self-talk paragraphs (lines that are clearly internal monologue).
-    //    Only strip from the top -- stop at the first paragraph that doesn't look like self-talk.
-    const selfTalkPrefixes = [
-        /^the user (?:is asking|asked|wants|needs)\b/i,
-        /^(?:from|based on) the (?:previous|earlier|above|context)\b/i,
-        /^i (?:have|already have|now have|can see|know|found)\b/i,
-        /^i (?:don['']t|do not) need to (?:call|use|run|check)\b/i,
-        /^(?:looking at|checking|reviewing) the (?:previous|earlier|above)\b/i,
-        /^(?:since|as) (?:the|i|we) (?:previous|already|can see)\b/i,
-        /^note[:\s]/i,
-    ];
-
-    const paragraphs = text.split(/\n\n+/);
-    let startIdx = 0;
-    for (let i = 0; i < paragraphs.length; i++) {
-        const para = paragraphs[i].trim();
-        const isSelfTalk = selfTalkPrefixes.some(re => re.test(para));
-        if (isSelfTalk) {
-            startIdx = i + 1;
-        } else {
-            break; // Stop at first non-self-talk paragraph
-        }
-    }
-
-    if (startIdx > 0) {
-        return paragraphs.slice(startIdx).join('\n\n').trim();
-    }
-
-    return text;
-}
-
-function stripToolBlocks(text: string): string {
-    let result = text;
-
-    // Remove <tooltoolname>...</tooltoolname><toolarguments>...</toolarguments> blocks
-    result = result.replace(/<tooltoolname>[\s\S]*?<\/tooltoolname>\s*<toolarguments>[\s\S]*?<\/toolarguments>/gi, '');
-    // Strip unclosed/partial <tooltoolname> blocks
-    result = result.replace(/<tooltoolname>[\s\S]*/gi, '');
-
-    // Remove qwen3 hallucinated marker tags (<tool_key>, <arg_key>, </tool_call>, etc.)
-    result = result.replace(/<\/?tool_key>/gi, '');
-    result = result.replace(/<\/?arg_key>/gi, '');
-    result = result.replace(/<\/?tool_call>/gi, '');
-
-    // Remove <tooljson>...</tool_json> blocks (Qwen3 drift format — mismatched open/close tags)
-    result = result.replace(/<tooljson>[\s\S]*?<\/tool_json>/gi, '');
-    // Also strip unclosed <tooljson> blocks (model stopped mid-output)
-    result = result.replace(/<tooljson>[\s\S]*/gi, '');
-
-    // Remove markdown code blocks containing tool calls first
-    result = result.replace(/```(?:json)?\s*\n?\s*\{[\s\S]*"name"[\s\S]*?\}\s*\n?```/gi, '');
-    
-    // Remove XML format using bracket counting (more robust than regex)
-    let pos = 0;
-    while (pos < result.length) {
-        const toolStart = result.indexOf('<tool>', pos);
-        if (toolStart === -1) break;
-        
-        const jsonStart = toolStart + 6;
-        let jsonEnd = jsonStart;
-        let braceCount = 0;
-        let inString = false;
-        let escapeNext = false;
-        let foundJson = false;
-        
-        for (let i = jsonStart; i < result.length; i++) {
-            const char = result[i];
-            
-            if (escapeNext) {
-                escapeNext = false;
-                continue;
-            }
-            
-            if (char === '\\') {
-                escapeNext = true;
-                continue;
-            }
-            
-            if (char === '"') {
-                inString = !inString;
-                continue;
-            }
-            
-            if (!inString) {
-                if (char === '{') {
-                    braceCount++;
-                    foundJson = true;
-                } else if (char === '}') {
-                    braceCount--;
-                    if (braceCount === 0 && foundJson) {
-                        jsonEnd = i + 1;
-                        break;
-                    }
-                }
-            }
-        }
-        
-        if (foundJson && braceCount === 0) {
-            // Find closing </tool> tag; if not found, just remove the <tool>{...} portion
-            let endPos = jsonEnd;
-            const closeTag = result.indexOf('</tool>', jsonEnd);
-            if (closeTag !== -1 && closeTag <= jsonEnd + 20) {
-                // Only consume </tool> if it's immediately after the JSON (with optional whitespace)
-                endPos = closeTag + 7;
-            }
-            result = result.slice(0, toolStart) + result.slice(endPos);
-            pos = toolStart;
-        } else {
-            pos = toolStart + 6;
-        }
-    }
-    
-    // Remove raw JSON format and bare tool_name {json} format - line by line
-    const lines = result.split('\n');
-    const KNOWN_TOOL_NAMES_SET = new Set(TOOL_DEFINITIONS.map(t => (t as { function: { name: string } }).function.name));
-    const filtered = lines.filter(line => {
-        const trimmed = line.trim();
-        // Remove raw JSON tool calls
-        if (trimmed.startsWith('{') && trimmed.includes('"name"')) {
-            try {
-                const parsed = JSON.parse(trimmed);
-                if (parsed.name && typeof parsed.name === 'string') {
-                    const hasArguments = 'arguments' in parsed;
-                    const hasOtherFields = Object.keys(parsed).filter(k => k !== 'name').length > 0;
-                    if (hasArguments || hasOtherFields) {
-                        return false;
-                    }
-                }
-            } catch { /* not valid JSON, keep the line */ }
-        }
-        // Remove bare tool_name {json} lines
-        const bareMatch = trimmed.match(/^(\w+)\s*\(?\s*(\{.+\})\s*\)?$/);
-        if (bareMatch && KNOWN_TOOL_NAMES_SET.has(bareMatch[1])) {
-            try {
-                JSON.parse(bareMatch[2]);
-                return false; // Valid tool call -- strip it
-            } catch { /* not valid JSON, keep */ }
-        }
-        return true;
-    });
-    
-    let out = filtered.join('\n').replace(/\n{2,}/g, '\n').trim();
-    // Remove code fences whose body is empty or only whitespace/punctuation after stripping tool blocks
-    out = out.replace(/```\w*\s*\n[\s})\]]*\n```/g, '').trim();
-    return out;
-}
+// parseTextToolCalls, stripModelSelfTalk, stripToolBlocks, cleanNativeDisplayContent,
+// cleanHistoryContent, classifyTurnOutcome are imported from './harness/responseParser'.
 
 // â"€â"€ Tool Middleware Chain â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
 // Inspired by the Thoth hook middleware pattern: each middleware is a pair of
@@ -4151,6 +3495,7 @@ IMPORTANT: This is background context only. If the user has given you a specific
         const routedFastModel = cfg.modelRoutingEnabled ? (cfg.fastModel || model) : model;
         const routedCriticModel = cfg.modelRoutingEnabled ? (cfg.criticModel || model) : model;
 
+        const _knownToolNames = new Set(TOOL_DEFINITIONS.map(t => (t as { function: { name: string } }).function.name));
         let silentToolRuns = 0; // Consecutive turns with tool calls but no visible output to user
         let _midStreamSpiralAborted = false;
         let _numPredictOverride: number | undefined; // set to -1 when last turn had a truncated write_file tool call
@@ -4647,7 +3992,7 @@ IMPORTANT: This is background context only. If the user has given you a specific
             // Rescue must fire BEFORE streamEnd so we can inject streamStart+token+streamEnd
             // as a self-contained visible bubble. After streamEnd the previous bubble closes.
             {
-                const rawDisplay = (isTextMode ? stripToolBlocks(result.content) : result.content
+                const rawDisplay = (isTextMode ? stripToolBlocks(result.content, _knownToolNames) : result.content
                     .replace(/<think>[\s\S]*?<\/think>/g, '')
                     .replace(/<think>[\s\S]*/g, '')
                     .trim()) || '';
@@ -4681,11 +4026,11 @@ IMPORTANT: This is background context only. If the user has given you a specific
             let displayContent: string;
 
             if (isTextMode) {
-                toolCalls    = parseTextToolCalls(result.content);
+                toolCalls    = parseTextToolCalls(result.content, _knownToolNames);
                 // Fallback 1: some models (e.g. gemma4) emit <tool> calls inside their thinking block
                 // rather than in visible content. If we got nothing from content, scan thinking too.
                 if (toolCalls.length === 0 && result.thinking) {
-                    const thinkingToolCalls = parseTextToolCalls(result.thinking);
+                    const thinkingToolCalls = parseTextToolCalls(result.thinking, _knownToolNames);
                     if (thinkingToolCalls.length > 0) {
                         logInfo(`[agent] Recovered ${thinkingToolCalls.length} tool call(s) from thinking block`);
                         toolCalls = thinkingToolCalls;
@@ -4923,29 +4268,12 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     this._unparsedToolTurns = 0; // parsed successfully -- reset counter
                 }
 
-                displayContent = stripToolBlocks(result.content);
+                displayContent = stripToolBlocks(result.content, _knownToolNames);
             } else {
                 toolCalls    = result.toolCalls;
                 // Strip native tool-call XML artifacts that qwen3 and similar models leak into
                 // their text content alongside proper native tool calls (e.g. stray </tool_call> tags).
-                displayContent = result.content
-                    .replace(/<think>[\s\S]*?<\/think>/g, '')              // strip full think blocks that leaked into content
-                    .replace(/<think>[\s\S]*/g, '')                        // strip unclosed think blocks (model cut off mid-think)
-                    .replace(/<scratch_pad>[\s\S]*?<\/scratch_pad>/g, '')  // Hermes 3 GOAP scratchpad blocks
-                    .replace(/<scratch_pad>[\s\S]*/g, '')                  // unclosed scratchpad
-                    .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '')  // full tool_call blocks
-                    .replace(/<\/?tool_call>/g, '')             // stray open/close tool_call tags
-                    .replace(/<function_calls>[\s\S]*?<\/function_calls>/g, '')  // full function_calls blocks
-                    .replace(/<\/?function_calls>/g, '')        // stray function_calls tags
-                    .replace(/<invoke(?:\s[^>]*)?>[\s\S]*?<\/invoke>/g, '') // full invoke blocks (with or without attributes)
-                    .replace(/<invoke(?:\s[^>]*)?>/g, '').replace(/<\/invoke>/g, '')  // stray invoke tags
-                    .replace(/<parameter[^>]*>[\s\S]*?<\/parameter>/g, '')  // full parameter blocks
-                    .replace(/<\/parameter>/g, '')              // stray closing parameter tags
-                    .replace(/<\/?function>/g, '')              // stray function open/close tags
-                    .replace(/<\/?tool_key>/g, '')              // qwen3 hallucinated marker tags
-                    .replace(/<\/?arg_key>/g, '')               // qwen3 hallucinated marker tags
-                    .replace(/^\s*\n/gm, '\n')  // collapse blank lines left by removal
-                    .trim();
+                displayContent = cleanNativeDisplayContent(result.content);
 
                 // Detect if model is outputting fake tool calls (JSON or XML) instead of using native API
                 if (!this.detectedFakeToolCalls && toolCalls.length === 0) {
@@ -5030,17 +4358,12 @@ IMPORTANT: This is background context only. If the user has given you a specific
             // Qwen3 embeds its chain-of-thought in content rather than the structured thinking field.
             // These blocks can be thousands of tokens each -- keeping them in history causes rapid
             // context bloat and think-spiral loops where the model re-reads its own reasoning.
-            const historyContent = (displayContent || result.content)
-                .replace(/<think>[\s\S]*?<\/think>/gi, '')
-                .replace(/<think>[\s\S]*/gi, '')                        // remove any unclosed think block
-                .replace(/<scratch_pad>[\s\S]*?<\/scratch_pad>/gi, '')  // Hermes 3 GOAP scratchpad
-                .replace(/<scratch_pad>[\s\S]*/gi, '')                  // unclosed scratchpad
-                .trim();
+            const historyContent = cleanHistoryContent(displayContent, result.content);
 
             // Store clean content in history (no raw tool XML, no think/scratchpad blocks)
             this.history.push({
                 role: 'assistant',
-                content: historyContent || result.content.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<scratch_pad>[\s\S]*?<\/scratch_pad>/gi, '').trim(),
+                content: historyContent || cleanHistoryContent('', result.content),
                 ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
             });
 
@@ -5242,7 +4565,7 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 //
                 // The read-saturation guard is kept separately because its action is unique:
                 // it injects actual file content so the model has what it needs to act.
-                const { thinkingLen, turnHasToolCall, turnHasText, turnHasThinkOnly, turnIsEmpty } = this.classifyTurnOutcome(toolCalls, displayContent, result.thinking);
+                const { thinkingLen, turnHasToolCall, turnHasText, turnHasThinkOnly, turnIsEmpty } = classifyTurnOutcome(toolCalls, displayContent, result.thinking);
 
                 // ── Cross-round loop detection ──────────────────────────────────────────
                 // Feed the reasoning text (thinking + display content) into ReasoningTrace.
@@ -9306,18 +8629,7 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
         return false;
     }
 
-    private classifyTurnOutcome(
-        toolCalls: unknown[],
-        displayContent: string,
-        thinking: string | undefined
-    ): { thinkingLen: number; turnHasToolCall: boolean; turnHasText: boolean; turnHasThinkOnly: boolean; turnIsEmpty: boolean } {
-        const thinkingLen = (thinking ?? '').length;
-        const turnHasToolCall   = toolCalls.length > 0;
-        const turnHasText       = displayContent.trim().length >= 20;
-        const turnHasThinkOnly  = !turnHasToolCall && !displayContent.trim() && thinkingLen > 0;
-        const turnIsEmpty       = !turnHasToolCall && !displayContent.trim() && thinkingLen === 0;
-        return { thinkingLen, turnHasToolCall, turnHasText, turnHasThinkOnly, turnIsEmpty };
-    }
+    // classifyTurnOutcome moved to ./harness/responseParser (imported above).
 
     private handleNoTool(
         resp: string,
