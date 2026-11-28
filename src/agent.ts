@@ -3675,87 +3675,20 @@ IMPORTANT: This is background context only. If the user has given you a specific
             const result = _mcResult.result;
 
 
-            // â"€â"€ Mid-stream spiral abort recovery â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-            // If streamFilter aborted the stream early due to detected repetition spiral,
-            // reset stopRef and inject a circuit-breaker nudge, then retry the turn.
-            // Reset consecutive abort counter when a turn completes cleanly (no spiral abort this turn).
-            if (!_midStreamSpiralAborted && this._consecutiveAborts > 0) {
-                logInfo(`[agent] Clean turn -- resetting consecutive abort counter (was ${this._consecutiveAborts})`);
-                this._consecutiveAborts = 0;
+            // ── Spiral-abort recovery (Phase 4.1b-i) ──────────────────────────────
+            // If the mid-stream spiral detector aborted the stream, inject a nudge
+            // and retry. Returns 'break' on too many aborts, 'continue' to retry, null on clean.
+            // When retries are exhausted (null + spiralAborted still true), fall through to
+            // response processing — _midStreamSpiralAborted stays true so the outer stop-check
+            // at the top of the next turn does not trigger a premature break.
+            {
+                const _spiralSignal = await this._handleSpiralAbortRecovery(_midStreamSpiralAborted, turn, post);
+                if (_spiralSignal === 'break') { loopExhausted = false; break; }
+                if (_spiralSignal === 'continue') { _midStreamSpiralAborted = false; continue; }
+                // null: clean turn (spiralAborted=false) or retries exhausted (spiralAborted still true)
+                // — fall through to response processing in both cases
             }
-            if (_midStreamSpiralAborted && this.autoRetryCount < this.effectiveMaxRetries) {
-                _midStreamSpiralAborted = false;
-                this.stopRef.stop = false;
-                this.autoRetryCount++;
-                this._consecutiveAborts++;
-                logWarn(`[agent] Mid-stream spiral aborted (turn ${turn}, attempt ${this.autoRetryCount}, consecutive aborts: ${this._consecutiveAborts}) -- injecting circuit-breaker`);
-                if (this._consecutiveAborts >= this.MAX_CONSECUTIVE_ABORTS) {
-                    logWarn(`[agent] MAX_CONSECUTIVE_ABORTS (${this.MAX_CONSECUTIVE_ABORTS}) reached -- stopping to protect Ollama`);
-                    post({ type: 'streamEnd' });
-                    post({ type: 'removeLastAssistant' });
-                    post({ type: 'error', text: `[warn] Agent stopped after ${this._consecutiveAborts} consecutive aborts -- Ollama protected. Please rephrase your request or try again.` });
-                    loopExhausted = false;
-                    break;
-                }
-                await new Promise(r => setTimeout(r, 500));
-                post({ type: 'streamEnd' });
-                post({ type: 'removeLastAssistant' });
-                const userMsg = this.history.filter(m => m.role === 'user').slice(-1)[0];
-                const userText = userMsg ? String(userMsg.content).slice(0, 500) : '';
-                // Extract concrete values (IPs, paths, hostnames) from the user's message
-                // and quote them back explicitly so the model cannot re-hallucinate them.
-                const ipsInMsg = [...(userText.matchAll(/\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/g))].map(m => m[1]);
-                const pathsInMsg = [...(userText.matchAll(/\/[a-zA-Z0-9_.\-/]{4,}/g))].map(m => m[0]);
-                const hostnamesInMsg = [...(userText.matchAll(/\b([a-zA-Z][a-zA-Z0-9\-]{2,}\.[a-zA-Z]{2,})\b/g))].map(m => m[1]);
-                const extractedFacts = [
-                    ...ipsInMsg.map(ip => `IP address: ${ip}`),
-                    ...pathsInMsg.map(p => `path: ${p}`),
-                    ...hostnamesInMsg.map(h => `hostname: ${h}`),
-                ].slice(0, 6).join('; ');
-                const factsClause = extractedFacts ? ` Concrete values extracted from the request: ${extractedFacts}. Use these EXACTLY -- do not modify or re-derive them.` : '';
 
-                // â"€â"€ Sweep-context recovery (consecutive aborts >= 2 mid-sweep) â"€â"€â"€â"€â"€â"€
-                // When the model spirals while doing a URL/value sweep (search->edit->search->edit),
-                // it reconstructs its progress list in thinking from memory -- the list grows each
-                // retry until it hits the spiral threshold. Fix: on 2nd+ abort, auto-read the
-                // last edited file and extract concrete remaining items so the model has ground
-                // truth instead of reconstructing from memory.
-                let sweepContextClause = '';
-                const lastEditCall = [...this._toolCallsThisRun].reverse().find(tc => tc.name === 'edit_file' || tc.name === 'write_file');
-                const isSweepTask = /\b(replace|swap|update|change|convert|fix)\b.*\b(url|link|amazon|amazon\.com|aliexpress|href|src|failed)\b/i.test(userText)
-                    || /\b(fix|fiz)\b.*\b(failed|broken|links?)\b/i.test(userText)
-                    || (/\b(amazon|aliexpress|ebay|shopify)\b/i.test(userText) && /\b(replace|swap|update|find|search|fix)\b/i.test(userText));
-                if (this._consecutiveAborts >= 1 && isSweepTask && lastEditCall?.path) {
-                    try {
-                        const sweepFilePath = path.isAbsolute(lastEditCall.path)
-                            ? lastEditCall.path
-                            : path.resolve(this.workspaceRoot, lastEditCall.path);
-                        const sweepFileContent = fs.readFileSync(sweepFilePath, 'utf8');
-                        // Extract remaining Amazon URLs -- show only the FIRST one to prevent enumeration spirals
-                        const remainingUrls = [...sweepFileContent.matchAll(/https?:\/\/(?:www\.)?amazon\.com\/[^\s)"'\]>]+/gi)].map(m => m[0]);
-                        if (remainingUrls.length > 0) {
-                            sweepContextClause = ` Do NOT enumerate progress. The NEXT Amazon URL to replace in "${lastEditCall.path}" is:\n  ${remainingUrls[0]}\n(${remainingUrls.length - 1} more after this one.) Search for an AliExpress alternative for THIS item only. ONE web_search call NOW.`;
-                            logInfo(`[agent] Sweep-context recovery: injected next Amazon URL (${remainingUrls.length} remaining) from "${lastEditCall.path}"`);
-                        } else {
-                            // No Amazon URLs remain -- the sweep may be complete
-                            sweepContextClause = ` The file "${lastEditCall.path}" no longer contains any Amazon URLs. The sweep may be complete -- verify and report to the user.`;
-                            logInfo(`[agent] Sweep-context recovery: no remaining Amazon URLs in "${lastEditCall.path}" -- sweep likely complete`);
-                        }
-                    } catch (e) {
-                        logWarn(`[agent] Sweep-context recovery: failed to read "${lastEditCall.path}": ${e}`);
-                    }
-                }
-
-                const spiralNudge = `[SYSTEM: Your previous response was aborted because it entered a repetition loop before making any tool call. The user's request was: "${userText}".${factsClause}${sweepContextClause} Do NOT enumerate what you have done. Do NOT list completed items. Make ONE tool call now -- the very next action only.]`;
-                // Replace the last injected spiral nudge instead of stacking multiple -- prevents history bloat
-                const lastMsg = this.history[this.history.length - 1];
-                if (lastMsg?.role === 'user' && String(lastMsg.content).startsWith('[SYSTEM: Your previous response was aborted')) {
-                    this.history[this.history.length - 1] = { role: 'user', content: spiralNudge };
-                } else {
-                    this.history.push({ role: 'user', content: spiralNudge });
-                }
-                continue;
-            }
 
             // â"€â"€ Think-leak rescue (pre-streamEnd) â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
             // gemma4 buries questions inside result.thinking, leaving result.content empty.
@@ -7937,6 +7870,109 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
      * The critic sees only the diff (removed/added lines), not the whole file,
      * to keep the call fast and focused.
      */
+    /**
+     * Phase 4.1b-i — Handle mid-stream spiral abort recovery at the top of each turn.
+     *
+     * When the stream filter detected runaway repetition and aborted early, this
+     * method: resets the abort flag, injects a circuit-breaker nudge into history,
+     * and signals the loop to retry the same turn. If MAX_CONSECUTIVE_ABORTS is hit,
+     * it emits an error and signals the loop to break.
+     *
+     * Also handles the clean-turn case: resets the consecutive-abort counter when no
+     * spiral abort occurred.
+     *
+     * Returns:
+     *   'break'    — MAX_CONSECUTIVE_ABORTS reached; loop should break (loopExhausted=false)
+     *   'continue' — spiral nudge injected; loop should continue (retry this turn)
+     *   null       — no spiral abort this turn; loop should proceed normally
+     */
+    private async _handleSpiralAbortRecovery(
+        spiralAborted: boolean,
+        turn: number,
+        post: PostFn
+    ): Promise<'break' | 'continue' | null> {
+        if (!spiralAborted && this._consecutiveAborts > 0) {
+            logInfo(`[agent] Clean turn -- resetting consecutive abort counter (was ${this._consecutiveAborts})`);
+            this._consecutiveAborts = 0;
+        }
+        if (!spiralAborted || this.autoRetryCount >= this.effectiveMaxRetries) {
+            return null;
+        }
+
+        this.stopRef.stop = false;
+        this.autoRetryCount++;
+        this._consecutiveAborts++;
+        logWarn(`[agent] Mid-stream spiral aborted (turn ${turn}, attempt ${this.autoRetryCount}, consecutive aborts: ${this._consecutiveAborts}) -- injecting circuit-breaker`);
+
+        if (this._consecutiveAborts >= this.MAX_CONSECUTIVE_ABORTS) {
+            logWarn(`[agent] MAX_CONSECUTIVE_ABORTS (${this.MAX_CONSECUTIVE_ABORTS}) reached -- stopping to protect Ollama`);
+            post({ type: 'streamEnd' });
+            post({ type: 'removeLastAssistant' });
+            post({ type: 'error', text: `[warn] Agent stopped after ${this._consecutiveAborts} consecutive aborts -- Ollama protected. Please rephrase your request or try again.` });
+            return 'break';
+        }
+
+        await new Promise(r => setTimeout(r, 500));
+        post({ type: 'streamEnd' });
+        post({ type: 'removeLastAssistant' });
+
+        const userMsg = this.history.filter(m => m.role === 'user').slice(-1)[0];
+        const userText = userMsg ? String(userMsg.content).slice(0, 500) : '';
+        // Extract concrete values (IPs, paths, hostnames) from the user's message
+        // and quote them back explicitly so the model cannot re-hallucinate them.
+        const ipsInMsg = [...(userText.matchAll(/\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/g))].map(m => m[1]);
+        const pathsInMsg = [...(userText.matchAll(/\/[a-zA-Z0-9_.\-/]{4,}/g))].map(m => m[0]);
+        const hostnamesInMsg = [...(userText.matchAll(/\b([a-zA-Z][a-zA-Z0-9\-]{2,}\.[a-zA-Z]{2,})\b/g))].map(m => m[1]);
+        const extractedFacts = [
+            ...ipsInMsg.map(ip => `IP address: ${ip}`),
+            ...pathsInMsg.map(p => `path: ${p}`),
+            ...hostnamesInMsg.map(h => `hostname: ${h}`),
+        ].slice(0, 6).join('; ');
+        const factsClause = extractedFacts ? ` Concrete values extracted from the request: ${extractedFacts}. Use these EXACTLY -- do not modify or re-derive them.` : '';
+
+        // ── Sweep-context recovery (consecutive aborts >= 2 mid-sweep) ──────
+        // When the model spirals while doing a URL/value sweep (search->edit->search->edit),
+        // it reconstructs its progress list in thinking from memory -- the list grows each
+        // retry until it hits the spiral threshold. Fix: on 2nd+ abort, auto-read the
+        // last edited file and extract concrete remaining items so the model has ground
+        // truth instead of reconstructing from memory.
+        let sweepContextClause = '';
+        const lastEditCall = [...this._toolCallsThisRun].reverse().find(tc => tc.name === 'edit_file' || tc.name === 'write_file');
+        const isSweepTask = /\b(replace|swap|update|change|convert|fix)\b.*\b(url|link|amazon|amazon\.com|aliexpress|href|src|failed)\b/i.test(userText)
+            || /\b(fix|fiz)\b.*\b(failed|broken|links?)\b/i.test(userText)
+            || (/\b(amazon|aliexpress|ebay|shopify)\b/i.test(userText) && /\b(replace|swap|update|find|search|fix)\b/i.test(userText));
+        if (this._consecutiveAborts >= 1 && isSweepTask && lastEditCall?.path) {
+            try {
+                const sweepFilePath = path.isAbsolute(lastEditCall.path)
+                    ? lastEditCall.path
+                    : path.resolve(this.workspaceRoot, lastEditCall.path);
+                const sweepFileContent = fs.readFileSync(sweepFilePath, 'utf8');
+                // Extract remaining Amazon URLs -- show only the FIRST one to prevent enumeration spirals
+                const remainingUrls = [...sweepFileContent.matchAll(/https?:\/\/(?:www\.)?amazon\.com\/[^\s)"'\]>]+/gi)].map(m => m[0]);
+                if (remainingUrls.length > 0) {
+                    sweepContextClause = ` Do NOT enumerate progress. The NEXT Amazon URL to replace in "${lastEditCall.path}" is:\n  ${remainingUrls[0]}\n(${remainingUrls.length - 1} more after this one.) Search for an AliExpress alternative for THIS item only. ONE web_search call NOW.`;
+                    logInfo(`[agent] Sweep-context recovery: injected next Amazon URL (${remainingUrls.length} remaining) from "${lastEditCall.path}"`);
+                } else {
+                    // No Amazon URLs remain -- the sweep may be complete
+                    sweepContextClause = ` The file "${lastEditCall.path}" no longer contains any Amazon URLs. The sweep may be complete -- verify and report to the user.`;
+                    logInfo(`[agent] Sweep-context recovery: no remaining Amazon URLs in "${lastEditCall.path}" -- sweep likely complete`);
+                }
+            } catch (e) {
+                logWarn(`[agent] Sweep-context recovery: failed to read "${lastEditCall.path}": ${e}`);
+            }
+        }
+
+        const spiralNudge = `[SYSTEM: Your previous response was aborted because it entered a repetition loop before making any tool call. The user's request was: "${userText}".${factsClause}${sweepContextClause} Do NOT enumerate what you have done. Do NOT list completed items. Make ONE tool call now -- the very next action only.]`;
+        // Replace the last injected spiral nudge instead of stacking multiple -- prevents history bloat
+        const lastMsg = this.history[this.history.length - 1];
+        if (lastMsg?.role === 'user' && String(lastMsg.content).startsWith('[SYSTEM: Your previous response was aborted')) {
+            this.history[this.history.length - 1] = { role: 'user', content: spiralNudge };
+        } else {
+            this.history.push({ role: 'user', content: spiralNudge });
+        }
+        return 'continue';
+    }
+
     /**
      * Phase 4.1a — Execute a single model call for one turn of the agent loop.
      *
