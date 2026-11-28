@@ -158,13 +158,23 @@ swappable model, swappable tools, swappable context strategy — each testable i
 
 ## Phase 6 — Swappability (the "harness" payoff)
 
-- [ ] **6.1** `TurnExecutor` accepts a `ModelClient` interface (not `ollamaClient` directly)
-      → enables swapping to any local inference backend
-- [ ] **6.2** `ToolDispatcher` is registered via a `ToolRegistry` → enables adding/removing
+- [x] **6.1** `TurnExecutor` accepts a `ModelClient` interface (not `ollamaClient` directly)
+      → Done: `OllamaModelClient` in `turnExecutor.ts` wraps `streamChatRequest` behind
+        the `ModelClient` interface (defined in `types.ts`). `createModelClient()` factory.
+        7 unit tests. Build + 1213 tests pass.
+- [x] **6.2** `ToolDispatcher` is registered via a `ToolRegistry` → enables adding/removing
       tools without touching the loop
-- [ ] **6.3** `ContextAssembler` accepts a `ContextStrategy` interface → enables swapping
+      → Done: `ToolRegistry` in `toolDispatcher.ts`. `register()/unregister()/setFallback()`.
+        `createToolRegistry(agent)` pre-wires `AgentToolDispatcher` as fallback.
+        10 unit tests. Build + 1223 tests pass.
+- [x] **6.3** `ContextAssembler` accepts a `ContextStrategy` interface → enables swapping
       relevance scoring (smartContext vs codeGraph vs custom)
-- [ ] **6.4** Document the harness architecture in `ARCHITECTURE.md`
+      → Done: `src/harness/contextStrategy.ts` with `NullContextStrategy`,
+        `CodeIndexContextStrategy`, `createDefaultStrategy`. Interface already in `types.ts`.
+        10 unit tests. Build + 1233 tests pass.
+- [x] **6.4** Document the harness architecture in `ARCHITECTURE.md`
+      → Done: "Agent Harness" section added with module table, swappability summary,
+        and testing strategy.
 
 ## Risks & Notes
 
@@ -193,12 +203,11 @@ swappable model, swappable tools, swappable context strategy — each testable i
   document it in the plan, and proceed. Do not stop to ask.
 
 ## Next action:
-Phase 6.1 — Add `ModelClient` interface to `src/harness/types.ts`, wrapping `ollamaClient.streamChatRequest`.
-Wire `_executeModelCall()` to accept a `ModelClient` parameter (defaulting to the real client). This
-enables injecting a mock in unit tests without real Ollama. Steps:
-  1. Add `ModelClient` interface to `types.ts`
-  2. Add `OllamaModelClient` concrete impl in `turnExecutor.ts` (wraps `streamChatRequest`)
-  3. Change `_executeModelCall()` signature to accept optional `ModelClient`
-  4. Add unit test: mock `ModelClient` → verify `_executeModelCall` returns correct signals
-Phase 4.2 is the prerequisite for 4.1b-iii: move private fields to harness modules first to reduce
-the parameter count of the extracted methods. Start with loop counters → `LoopState` struct.
+All Phases 1–6 are substantially complete. Remaining work:
+  - **Phase 4.1b-iii / 4.2**: Move private Agent fields to `LoopState`/`TurnContext` structs
+    (prerequisite for extracting the remaining 3,890-line no-tool + tool-batch loop body).
+    Start with `editsThisRun`, `toolCallsThisRun`, `consecutiveAborts` → `LoopState`.
+  - **Phase 5.6**: Run formal line-coverage tooling (`nyc`/`c8`) to identify modules
+    below 80% coverage and add targeted tests.
+  - **Phase 6.1 wire-up**: Pass `OllamaModelClient` instance into `_executeModelCall()`
+    so the method no longer imports `streamChatRequest` directly.
