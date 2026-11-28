@@ -3690,352 +3690,15 @@ IMPORTANT: This is background context only. If the user has given you a specific
             }
 
 
-            // â"€â"€ Think-leak rescue (pre-streamEnd) â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-            // gemma4 buries questions inside result.thinking, leaving result.content empty.
-            // Rescue must fire BEFORE streamEnd so we can inject streamStart+token+streamEnd
-            // as a self-contained visible bubble. After streamEnd the previous bubble closes.
-            {
-                const rawDisplay = (isTextMode ? stripToolBlocks(result.content, _knownToolNames) : result.content
-                    .replace(/<think>[\s\S]*?<\/think>/g, '')
-                    .replace(/<think>[\s\S]*/g, '')
-                    .trim()) || '';
-                if (!rawDisplay.trim() && !result.toolCalls?.length && result.thinking) {
-                    const paragraphs = result.thinking.split(/\n{2,}/).map((p: string) => p.trim()).filter(Boolean);
-                    const lastPara = paragraphs[paragraphs.length - 1] ?? '';
-                    const secondLast = paragraphs[paragraphs.length - 2] ?? '';
-                    const questionPara = [lastPara, secondLast].find((p: string) =>
-                        p.includes('?') || /would you|did you|shall i|do you want|are you looking/i.test(p)
-                    );
-                    if (questionPara && questionPara.length > 20 && questionPara.length < 600) {
-                        logInfo(`[agent] Think-leak rescue: surfacing question from thinking as visible bubble`);
-                        post({ type: 'streamEnd' });   // close the thinking-only bubble
-                        post({ type: 'streamStart' });  // open a new clean bubble
-                        post({ type: 'token', text: questionPara });
-                        // streamEnd for this new bubble falls through to the one below
-                    }
-                }
+            // ── Parse model response (think-leak rescue + tool call extraction) ────────
+            const _prResult = await this._parseModelResponse(result, isTextMode, model, post, _knownToolNames);
+            if (_prResult.signal === 'retry') {
+                turn += _prResult.turnDelta;
+                if (_prResult.numPredictOverride !== undefined) { _numPredictOverride = _prResult.numPredictOverride; }
+                continue;
             }
-
-            post({ type: 'streamEnd' });
-
-            // Store logprob confidence for use in tool handlers (e.g. edit_file warning)
-            this._lastResponseAvgLogprob = result.avgLogprob;
-
-            // Log full content for debugging
-            logInfo(`[agent] Full response content (${result.content.length} chars): ${result.content}`);
-
-            // â"€â"€ Extract tool calls depending on mode â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-            let toolCalls: OllamaToolCall[];
-            let displayContent: string;
-
-            if (isTextMode) {
-                toolCalls    = parseTextToolCalls(result.content, _knownToolNames);
-                // Fallback 1: some models (e.g. gemma4) emit <tool> calls inside their thinking block
-                // rather than in visible content. If we got nothing from content, scan thinking too.
-                if (toolCalls.length === 0 && result.thinking) {
-                    const thinkingToolCalls = parseTextToolCalls(result.thinking, _knownToolNames);
-                    if (thinkingToolCalls.length > 0) {
-                        logInfo(`[agent] Recovered ${thinkingToolCalls.length} tool call(s) from thinking block`);
-                        toolCalls = thinkingToolCalls;
-                    }
-                }
-                // Fallback 2: gemma4 sometimes emits native Ollama tool_calls (p.message.tool_calls) even
-                // in text-mode, producing 0 content chars but a populated result.toolCalls array.
-                // When both text parsing and thinking scanning found nothing, use the native calls directly.
-                if (toolCalls.length === 0 && result.toolCalls?.length) {
-                    // Patch: if model emits read_file/shell_read/edit_file with no path in text-mode,
-                    // and the thinking block names a specific file, extract the path and inject it.
-                    // qwen3 knows the right filename (visible in thinking) but cannot serialize it
-                    // into an XML <tool> block — its only output is an empty-args native call.
-                    if (result.toolCalls.length === 1) {
-                        const rc = result.toolCalls[0];
-                        const rcName = rc.function?.name ?? '';
-                        const rcArgs = rc.function?.arguments ?? {};
-                        const needsPath = ['read_file', 'shell_read', 'edit_file', 'write_file'].includes(rcName)
-                            && !rcArgs.path && !rcArgs.file_path;
-                        if (needsPath) {
-                            // Try to infer path from thinking block (quoted filename or filename with known extension)
-                            const thinkingText = result.thinking ?? '';
-                            const fileMatch =
-                                thinkingText.match(/"([^"]+\.(?:txt|md|pdf|pptx|docx|py|ts|js|json|yaml|yml|csv|sh|html|htm|css|toml|ini|cfg|conf))"/) ||
-                                thinkingText.match(/'([^']+\.(?:txt|md|pdf|pptx|docx|py|ts|js|json|yaml|yml|csv|sh|html|htm|css|toml|ini|cfg|conf))'/) ||
-                                // No spaces in filenames — [\w\-./]* only. The old [\w\s\-]* pattern
-                                // matched sentences like "Let me read the auth.py" as a "filename",
-                                // injecting the full sentence as the path argument.
-                                thinkingText.match(/\b([\w][\w.\-/]*\.(?:txt|md|pdf|pptx|docx|py|ts|js|json|yaml|yml|csv|sh|html|htm|css|toml|ini|cfg|conf))\b/);
-                            if (fileMatch) {
-                                const inferredPath = fileMatch[1].trim();
-                                logInfo(`[agent] Patching empty-args ${rcName} with path inferred from thinking: "${inferredPath}"`);
-                                rc.function.arguments = { ...rcArgs, path: inferredPath };
-                            }
-                            // If thinking extraction failed, the call proceeds with empty args and will
-                            // return the workspace listing — the repeat-suppression guard below will then
-                            // inject a redirect containing the actual filenames on the next attempt.
-                        }
-                    }
-
-                    // Guard: if the recovered native call is identical to a recently-failed call
-                    // (appears 2+ times in the last 4 tool sigs), the model is stuck despite
-                    // receiving correct tool results — it cannot self-correct its output format.
-                    // NOTE: only check the tail (last 4), NOT the full window — the window is
-                    // preserved across continuations so a legitimately-repeated command (e.g.
-                    // `git status`, `ls`) would otherwise cause false positives mid-session.
-                    const recoveredSig = result.toolCalls.length === 1
-                        ? `${result.toolCalls[0].function.name}_${JSON.stringify(result.toolCalls[0].function.arguments ?? {})}`
-                        : null;
-                    const recentRepeatCount = recoveredSig
-                        ? this._recentToolSigs.slice(-4).filter(s => s === recoveredSig).length
-                        : 0;
-                    if (recoveredSig && recentRepeatCount >= 2) {
-                        this._nativeRecoverySuppressCount = (this._nativeRecoverySuppressCount ?? 0) + 1;
-                        logWarn(`[agent] Native tool call recovery suppressed — "${result.toolCalls[0].function.name}" with same args appeared ${recentRepeatCount}x recently (suppression #${this._nativeRecoverySuppressCount})`);
-                        const toolName2 = result.toolCalls[0].function.name;
-                        if (this._nativeRecoverySuppressCount >= 3) {
-                            logWarn(`[agent] Hard-stopping native recovery loop after ${this._nativeRecoverySuppressCount} suppressions`);
-                            post({ type: 'streamEnd' });
-                            post({ type: 'removeLastAssistant' });
-                            // Show a chat bubble (not a red error) so the user can reply and continue
-                            const _taskCtx = (this._originalTaskMessage || this._currentTaskMessage || '').slice(0, 150);
-                            const stuckHintMsg = toolName2 === 'run_command'
-                                ? `The command has been repeated ${recentRepeatCount}+ times without progress. Try rephrasing the task or splitting it into a smaller step.`
-                                : toolName2 === 'shell_read'
-                                ? `The same shell command has been repeated ${recentRepeatCount}+ times. Try a different approach — use \`find_files\` or \`read_file\` instead.`
-                                : `\`${toolName2}\` was called with empty or missing arguments ${recentRepeatCount}+ times and could not recover. The model may be struggling with its current context.`;
-                            const stuckNote = [
-                                `I got stuck trying to call \`${toolName2}\` — the same call repeated ${recentRepeatCount}+ times with no progress.`,
-                                stuckHintMsg,
-                                _taskCtx ? `\nI was working on: _${_taskCtx}_` : '',
-                                `\nYou can reply to try again, rephrase the task, or type \`/compact\` to clear context and restart.`,
-                            ].filter(Boolean).join(' ');
-                            post({ type: 'streamStart' });
-                            post({ type: 'token', text: stuckNote });
-                            post({ type: 'streamEnd' });
-                            loopExhausted = false;
-                            break;
-                        }
-                        // Suppressed but not yet hard-stopping: inject a redirect.
-                        // For run_command, tell the model to try something different.
-                        // For file tools, list workspace files so it can emit a correct path.
-                        toolCalls = [];
-                        if (toolName2 === 'run_command') {
-                            const lastArgs = result.toolCalls[0].function.arguments ?? {};
-                            const lastCmd = (lastArgs as Record<string, unknown>).command ?? '';
-                            this.history.pop();
-                            this.history.push({ role: 'user', content: `[SYSTEM: You called run_command with the same command "${lastCmd}" ${recentRepeatCount} times. That command is not working. Stop repeating it. Either try a different command to accomplish the same goal, or call write_file / edit_file to make the change directly without running a shell command.]` });
-                            post({ type: 'removeLastAssistant' });
-                            logWarn(`[agent] Injecting run_command retry-redirect for stuck command: ${lastCmd}`);
-                        } else {
-                            let fileList = '';
-                            try {
-                                const wsEntries = fs.readdirSync(this.workspaceRoot, { withFileTypes: true });
-                                fileList = wsEntries
-                                    .filter(e => e.isFile() && !e.name.startsWith('.'))
-                                    .map(e => `"${e.name}"`)
-                                    .join(', ');
-                            } catch { /* ignore */ }
-                            const exampleFile = fileList ? fileList.split(',')[0].trim().replace(/^"|"$/g, '') : 'FILENAME';
-                            const exampleArgs = toolName2 === 'shell_read'
-                                ? `{"command":"cat ${exampleFile}"}`
-                                : `{"path":"${exampleFile}"}`;
-                            const _taskAnchor2 = (this._originalTaskMessage || this._currentTaskMessage || '').slice(0, 150);
-                            const taskLine = _taskAnchor2 ? ` Your current task is: "${_taskAnchor2}".` : '';
-                            const fileHint = fileList
-                                ? `The workspace contains: ${fileList}.${taskLine} Output ONLY a <tool> block like: <tool>{"name":"${toolName2}","arguments":${exampleArgs}}</tool>`
-                                : `Output ONLY a <tool> block: <tool>{"name":"${toolName2}","arguments":${exampleArgs}}</tool>`;
-                            const stuckMsg = toolName2 === 'shell_read'
-                                ? `[SYSTEM: You called shell_read with the same command repeatedly and it is not working. Try a different command. ${fileHint}]`
-                                : `[SYSTEM: You called ${toolName2} with no path or the same path repeatedly. ${fileHint}]`;
-                            this.history.pop();
-                            this.history.push({ role: 'user', content: stuckMsg });
-                            post({ type: 'removeLastAssistant' });
-                            logWarn(`[agent] Injecting file-list redirect for empty-args ${toolName2}`);
-                        }
-                        continue;
-                    } else {
-                        logInfo(`[agent] Recovered ${result.toolCalls.length} native tool call(s) from Ollama response in text-mode`);
-                        toolCalls = result.toolCalls;
-                    }
-                }
-
-                // Detect truncated write_file tool calls (content cap hit mid-JSON).
-                // When num_predict=2048 cuts the stream inside a large <tool>{"name":"write_file",...}
-                // block, the JSON is incomplete and parseTextToolCalls returns nothing. Retry with
-                // num_predict=-1 so the full file content can be emitted on the next turn.
-                if (toolCalls.length === 0 && result.content.includes('"write_file"') && result.content.includes('<tool>')) {
-                    const hasUnclosedTool = !/<\/tool>/.test(result.content.slice(result.content.lastIndexOf('<tool>')));
-                    if (hasUnclosedTool) {
-                        logWarn(`[agent] Truncated write_file tool call detected — retrying with num_predict=-1`);
-                        _numPredictOverride = -1;
-                        this.history.pop(); // remove the truncated assistant turn
-                        this.history.push({ role: 'user', content: '[SYSTEM: Your last write_file tool call was cut off mid-content. Retry it now, outputting the complete file content in one tool call.]' });
-                        post({ type: 'removeLastAssistant' });
-                        continue;
-                    }
-                }
-
-                // Guard: detect gemma4-style unparseable tool loops (OLLAMA_LOOP_BUG.md).
-                // When the model produces output that looks like a tool call but nothing parsed,
-                // all existing guards miss it because they require a dispatched tool call.
-                // After MAX_UNPARSED_TOOL_TURNS, inject a format correction and break the loop.
-                if (toolCalls.length === 0) {
-                    const raw = result.content + (result.thinking ?? '');
-                    const looksLikeToolAttempt =
-                        /call:[a-z_]+\s*[({]/.test(raw) ||           // gemma4: call:edit_file_at_line{...}
-                        /`\s*\|\s*[^`]+\|/.test(raw) ||              // backtick-delimited table content
-                        /<\|"\|>/.test(raw) ||                        // <|"|> path delimiter
-                        (/edit_file|write_file|shell_read/.test(raw) && /\{/.test(raw)); // JSON-ish tool ref
-                    if (looksLikeToolAttempt) {
-                        this._unparsedToolTurns++;
-                        logWarn(`[agent] Unparseable tool output (turn ${this._unparsedToolTurns}/${this.MAX_UNPARSED_TOOL_TURNS}): ${raw.slice(0, 120)}`);
-                        if (this._unparsedToolTurns >= this.MAX_UNPARSED_TOOL_TURNS) {
-                            this._unparsedToolTurns = 0;
-                            // Count how many pre-draft nudges already injected this run (avoids matching model output)
-                            const preDraftNudgesInjected = this.history.filter(
-                                m => m.role === 'user' && typeof m.content === 'string'
-                                    && (m.content.includes('writing the file content inside your thinking block')
-                                        || m.content.includes('STOP writing content in your thinking block')
-                                        || m.content.includes('pre-drafted in thinking'))
-                            ).length;
-                            const isPreDraftLoop = preDraftNudgesInjected >= 2
-                                || result.content.includes('writing the file content inside your thinking block');
-                            if (isPreDraftLoop) {
-                                this._preDraftRecoveryAttempts++;
-                                const targetPath = this._lastAttemptedEditPath || this._lastEditedFilePath;
-
-                                // Hard stop after 4 failed recovery attempts
-                                if (this._preDraftRecoveryAttempts >= 4) {
-                                    logWarn(`[agent] Pre-draft loop: ${this._preDraftRecoveryAttempts} recovery attempts failed -- stopping`);
-                                    post({ type: 'streamEnd' });
-                                    post({ type: 'removeLastAssistant' });
-                                    const stuckNote = [
-                                        `⚠️ I got stuck in a pre-draft loop after ${this._preDraftRecoveryAttempts} recovery attempts — the model kept generating file content in its thinking block instead of emitting a tool call.`,
-                                        targetPath ? `\n\nFile: \`${targetPath}\`` : '',
-                                        `\n\n**To retry:** Ask me to write the file using a specific tool, e.g. _"Call write_file to save [filename] with these changes: ..."_`,
-                                        `\n\nIf this keeps happening, try a different model or reduce the file size.`,
-                                    ].filter(Boolean).join('');
-                                    post({ type: 'streamStart' });
-                                    post({ type: 'token', text: stuckNote });
-                                    post({ type: 'streamEnd' });
-                                    loopExhausted = false;
-                                    break;
-                                }
-
-                                // Attempt 3: minimal nudge — no file content, just demand the tool call directly.
-                                // This helps when the model is overwhelmed by injected content and keeps re-drafting.
-                                if (this._preDraftRecoveryAttempts === 3) {
-                                    logWarn('[agent] Pre-draft loop attempt 3 -- using minimal no-content nudge');
-                                    this.history.push({
-                                        role: 'user',
-                                        content: `[SYSTEM: Pre-draft loop detected (attempt 3). Do NOT think. Do NOT draft content. Output this exact tool call and nothing else — replace <content> with the file text:\n<tool>{"name":"write_file","arguments":{"path":"${targetPath || '<file path>'}","content":"<content>"}}</tool>]`,
-                                    });
-                                    post({ type: 'removeLastAssistant' });
-                                    logWarn(`[agent] Pre-draft recovery attempt 3: minimal nudge (${targetPath || 'no path known'})`);
-                                    continue;
-                                }
-
-                                // Attempts 1–2: inject file content and force write_file
-                                logWarn('[agent] Pre-draft loop detected -- injecting file content to force write_file');
-                                let fileContentBlock = '';
-                                if (targetPath && this.workspaceRoot) {
-                                    try {
-                                        const fullPath = path.isAbsolute(targetPath)
-                                            ? targetPath
-                                            : path.join(this.workspaceRoot, targetPath);
-                                        if (fs.existsSync(fullPath)) {
-                                            const fileLines = fs.readFileSync(fullPath, 'utf8').split('\n');
-                                            const numbered = fileLines.map((l, i) => `${String(i + 1).padStart(4, ' ')}: ${l}`).join('\n');
-                                            const truncated = numbered.length > 12000 ? numbered.slice(0, 12000) + '\n...(truncated)' : numbered;
-                                            fileContentBlock = `\n\n[CURRENT FILE: ${targetPath}]\n${truncated}`;
-                                        }
-                                    } catch { /* ignore -- inject what we have */ }
-                                }
-                                this.history.push({
-                                    role: 'user',
-                                    content: `[SYSTEM: STOP thinking. You have been in a pre-draft loop — drafting file content in thinking instead of calling a tool. Your thinking is being cut off each time. DO NOT draft in thinking again.${fileContentBlock}\n\nEmit ONE tool call NOW:\n<tool>{"name":"write_file","arguments":{"path":"${targetPath || '<target file>'}","content":"<full updated file content>"}}</tool>\nUse the file content above as your base. Output ONLY the tool call — no thinking, no explanation.]`,
-                                });
-                                post({ type: 'removeLastAssistant' });
-                                logWarn(`[agent] Pre-draft recovery attempt ${this._preDraftRecoveryAttempts}: injected file content (${targetPath || 'no path known'}), forcing write_file`);
-                                continue;
-                            }
-                            logWarn('[agent] Breaking unparseable-tool loop -- injecting format correction');
-                            this.history.push({
-                                role: 'user',
-                                content: '[SYSTEM: Your tool call format is invalid and cannot be parsed. You may be using backticks or non-standard delimiters. Use ONLY the XML format: <tool>{"name": "TOOL_NAME", "arguments": {...}}</tool> with proper JSON double-quotes. If the content contains special characters, use write_file instead of edit_file_at_line -- write_file handles any content safely.]',
-                            });
-                            continue;
-                        }
-                    } else {
-                        this._unparsedToolTurns = 0; // reset if output doesn't look like a tool attempt
-                    }
-                } else {
-                    this._unparsedToolTurns = 0; // parsed successfully -- reset counter
-                }
-
-                displayContent = stripToolBlocks(result.content, _knownToolNames);
-            } else {
-                toolCalls    = result.toolCalls;
-                // Strip native tool-call XML artifacts that qwen3 and similar models leak into
-                // their text content alongside proper native tool calls (e.g. stray </tool_call> tags).
-                displayContent = cleanNativeDisplayContent(result.content);
-
-                // Detect if model is outputting fake tool calls (JSON or XML) instead of using native API
-                if (!this.detectedFakeToolCalls && toolCalls.length === 0) {
-                    const content = result.content;
-                    // Use same detection logic as parser for consistency
-                    const hasXmlToolCall = content.includes('<tool>');
-                    const hasCodeBlockToolCall = (() => {
-                        const codeBlockRegex = /```(?:json)?\s*\n?\s*(\{[\s\S]*?\})\s*\n?```/gi;
-                        let m: RegExpExecArray | null;
-                        while ((m = codeBlockRegex.exec(content)) !== null) {
-                            try {
-                                const parsed = JSON.parse(m[1]);
-                                if (parsed.name && typeof parsed.name === 'string') { return true; }
-                            } catch { /* not valid JSON */ }
-                        }
-                        return false;
-                    })();
-                    const hasJsonToolCall = (() => {
-                        // Check single-line JSON
-                        const singleLine = content.split('\n').some(line => {
-                            const trimmed = line.trim();
-                            if (trimmed.startsWith('{') && trimmed.includes('"name"')) {
-                                try {
-                                    const parsed = JSON.parse(trimmed);
-                                    return parsed.name && typeof parsed.name === 'string';
-                                } catch {
-                                    return false;
-                                }
-                            }
-                            return false;
-                        });
-                        if (singleLine) return true;
-                        // Check multi-line JSON with "name" field
-                        const multiLine = content.match(/\{[\s\S]*"name"\s*:\s*"[^"]+"[\s\S]*?\}/);
-                        if (multiLine) {
-                            try {
-                                const parsed = JSON.parse(multiLine[0]);
-                                return parsed.name && typeof parsed.name === 'string';
-                            } catch { return false; }
-                        }
-                        return false;
-                    })();
-                    
-                    if (hasJsonToolCall || hasXmlToolCall || hasCodeBlockToolCall) {
-                        this.detectedFakeToolCalls = true;
-                        this.toolMode = 'text';
-                        Agent.textModeModels.add(model);
-                        logInfo(`Model ${model} outputting fake tool calls instead of using native API -> switching to text mode (remembered)`);
-                        logInfo(`[agent] Content sample: ${content.slice(0, 300)}`);
-                        post({ type: 'streamEnd' });
-                        post({ type: 'removeLastAssistant' });
-                        post({ type: 'modeSwitch', mode: 'text', model });
-                        if (++this.modeSwitchRetries <= this.MAX_MODE_SWITCH_RETRIES) {
-                            turn--;
-                        }
-                        continue;
-                    }
-                }
-            }
+            if (_prResult.signal === 'break') { loopExhausted = false; break; }
+            let { toolCalls, displayContent } = _prResult;
 
             // â"€â"€ Response hygiene: strip model bad habits before display â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
             // Remove "[emoji]'­ Thought process" / "## Analysis" / "## Summary" section headers
@@ -7886,6 +7549,364 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
      *   'continue' — spiral nudge injected; loop should continue (retry this turn)
      *   null       — no spiral abort this turn; loop should proceed normally
      */
+    private async _parseModelResponse(
+        result: StreamResult,
+        isTextMode: boolean,
+        model: string,
+        post: PostFn,
+        knownToolNames: Set<string>
+    ): Promise<
+        | { signal: 'ok'; toolCalls: OllamaToolCall[]; displayContent: string }
+        | { signal: 'retry'; turnDelta: number; numPredictOverride?: number }
+        | { signal: 'break' }
+    > {
+        // ── Think-leak rescue (pre-streamEnd) ────────────────────────────────────────
+        // gemma4 buries questions inside result.thinking, leaving result.content empty.
+        // Rescue must fire BEFORE streamEnd so we can inject streamStart+token+streamEnd
+        // as a self-contained visible bubble. After streamEnd the previous bubble closes.
+        {
+            const rawDisplay = (isTextMode ? stripToolBlocks(result.content, knownToolNames) : result.content
+                .replace(/<think>[\s\S]*?<\/think>/g, '')
+                .replace(/<think>[\s\S]*/g, '')
+                .trim()) || '';
+            if (!rawDisplay.trim() && !result.toolCalls?.length && result.thinking) {
+                const paragraphs = result.thinking.split(/\n{2,}/).map((p: string) => p.trim()).filter(Boolean);
+                const lastPara = paragraphs[paragraphs.length - 1] ?? '';
+                const secondLast = paragraphs[paragraphs.length - 2] ?? '';
+                const questionPara = [lastPara, secondLast].find((p: string) =>
+                    p.includes('?') || /would you|did you|shall i|do you want|are you looking/i.test(p)
+                );
+                if (questionPara && questionPara.length > 20 && questionPara.length < 600) {
+                    logInfo(`[agent] Think-leak rescue: surfacing question from thinking as visible bubble`);
+                    post({ type: 'streamEnd' });   // close the thinking-only bubble
+                    post({ type: 'streamStart' });  // open a new clean bubble
+                    post({ type: 'token', text: questionPara });
+                    // streamEnd for this new bubble falls through to the one below
+                }
+            }
+        }
+
+        post({ type: 'streamEnd' });
+
+        // Store logprob confidence for use in tool handlers (e.g. edit_file warning)
+        this._lastResponseAvgLogprob = result.avgLogprob;
+
+        // Log full content for debugging
+        logInfo(`[agent] Full response content (${result.content.length} chars): ${result.content}`);
+
+        // ── Extract tool calls depending on mode ──────────────────────────────────────
+        let toolCalls: OllamaToolCall[];
+        let displayContent: string;
+
+        if (isTextMode) {
+            toolCalls    = parseTextToolCalls(result.content, knownToolNames);
+            // Fallback 1: some models (e.g. gemma4) emit <tool> calls inside their thinking block
+            // rather than in visible content. If we got nothing from content, scan thinking too.
+            if (toolCalls.length === 0 && result.thinking) {
+                const thinkingToolCalls = parseTextToolCalls(result.thinking, knownToolNames);
+                if (thinkingToolCalls.length > 0) {
+                    logInfo(`[agent] Recovered ${thinkingToolCalls.length} tool call(s) from thinking block`);
+                    toolCalls = thinkingToolCalls;
+                }
+            }
+            // Fallback 2: gemma4 sometimes emits native Ollama tool_calls (p.message.tool_calls) even
+            // in text-mode, producing 0 content chars but a populated result.toolCalls array.
+            // When both text parsing and thinking scanning found nothing, use the native calls directly.
+            if (toolCalls.length === 0 && result.toolCalls?.length) {
+                // Patch: if model emits read_file/shell_read/edit_file with no path in text-mode,
+                // and the thinking block names a specific file, extract the path and inject it.
+                // qwen3 knows the right filename (visible in thinking) but cannot serialize it
+                // into an XML <tool> block -- its only output is an empty-args native call.
+                if (result.toolCalls.length === 1) {
+                    const rc = result.toolCalls[0];
+                    const rcName = rc.function?.name ?? '';
+                    const rcArgs = rc.function?.arguments ?? {};
+                    const needsPath = ['read_file', 'shell_read', 'edit_file', 'write_file'].includes(rcName)
+                        && !rcArgs.path && !rcArgs.file_path;
+                    if (needsPath) {
+                        // Try to infer path from thinking block (quoted filename or filename with known extension)
+                        const thinkingText = result.thinking ?? '';
+                        const fileMatch =
+                            thinkingText.match(/"([^"]+\.(?:txt|md|pdf|pptx|docx|py|ts|js|json|yaml|yml|csv|sh|html|htm|css|toml|ini|cfg|conf))"/) ||
+                            thinkingText.match(/'([^']+\.(?:txt|md|pdf|pptx|docx|py|ts|js|json|yaml|yml|csv|sh|html|htm|css|toml|ini|cfg|conf))'/) ||
+                            // No spaces in filenames -- [\w\-./]* only. The old [\w\s\-]* pattern
+                            // matched sentences like "Let me read the auth.py" as a "filename",
+                            // injecting the full sentence as the path argument.
+                            thinkingText.match(/\b([\w][\w.\-/]*\.(?:txt|md|pdf|pptx|docx|py|ts|js|json|yaml|yml|csv|sh|html|htm|css|toml|ini|cfg|conf))\b/);
+                        if (fileMatch) {
+                            const inferredPath = fileMatch[1].trim();
+                            logInfo(`[agent] Patching empty-args ${rcName} with path inferred from thinking: "${inferredPath}"`);
+                            rc.function.arguments = { ...rcArgs, path: inferredPath };
+                        }
+                        // If thinking extraction failed, the call proceeds with empty args and will
+                        // return the workspace listing -- the repeat-suppression guard below will then
+                        // inject a redirect containing the actual filenames on the next attempt.
+                    }
+                }
+
+                // Guard: if the recovered native call is identical to a recently-failed call
+                // (appears 2+ times in the last 4 tool sigs), the model is stuck despite
+                // receiving correct tool results -- it cannot self-correct its output format.
+                // NOTE: only check the tail (last 4), NOT the full window -- the window is
+                // preserved across continuations so a legitimately-repeated command (e.g.
+                // `git status`, `ls`) would otherwise cause false positives mid-session.
+                const recoveredSig = result.toolCalls.length === 1
+                    ? `${result.toolCalls[0].function.name}_${JSON.stringify(result.toolCalls[0].function.arguments ?? {})}`
+                    : null;
+                const recentRepeatCount = recoveredSig
+                    ? this._recentToolSigs.slice(-4).filter(s => s === recoveredSig).length
+                    : 0;
+                if (recoveredSig && recentRepeatCount >= 2) {
+                    this._nativeRecoverySuppressCount = (this._nativeRecoverySuppressCount ?? 0) + 1;
+                    logWarn(`[agent] Native tool call recovery suppressed -- "${result.toolCalls[0].function.name}" with same args appeared ${recentRepeatCount}x recently (suppression #${this._nativeRecoverySuppressCount})`);
+                    const toolName2 = result.toolCalls[0].function.name;
+                    if (this._nativeRecoverySuppressCount >= 3) {
+                        logWarn(`[agent] Hard-stopping native recovery loop after ${this._nativeRecoverySuppressCount} suppressions`);
+                        post({ type: 'streamEnd' });
+                        post({ type: 'removeLastAssistant' });
+                        // Show a chat bubble (not a red error) so the user can reply and continue
+                        const _taskCtx = (this._originalTaskMessage || this._currentTaskMessage || '').slice(0, 150);
+                        const stuckHintMsg = toolName2 === 'run_command'
+                            ? `The command has been repeated ${recentRepeatCount}+ times without progress. Try rephrasing the task or splitting it into a smaller step.`
+                            : toolName2 === 'shell_read'
+                            ? `The same shell command has been repeated ${recentRepeatCount}+ times. Try a different approach -- use \`find_files\` or \`read_file\` instead.`
+                            : `\`${toolName2}\` was called with empty or missing arguments ${recentRepeatCount}+ times and could not recover. The model may be struggling with its current context.`;
+                        const stuckNote = [
+                            `I got stuck trying to call \`${toolName2}\` -- the same call repeated ${recentRepeatCount}+ times with no progress.`,
+                            stuckHintMsg,
+                            _taskCtx ? `\nI was working on: _${_taskCtx}_` : '',
+                            `\nYou can reply to try again, rephrase the task, or type \`/compact\` to clear context and restart.`,
+                        ].filter(Boolean).join(' ');
+                        post({ type: 'streamStart' });
+                        post({ type: 'token', text: stuckNote });
+                        post({ type: 'streamEnd' });
+                        return { signal: 'break' };
+                    }
+                    // Suppressed but not yet hard-stopping: inject a redirect.
+                    // For run_command, tell the model to try something different.
+                    // For file tools, list workspace files so it can emit a correct path.
+                    toolCalls = [];
+                    if (toolName2 === 'run_command') {
+                        const lastArgs = result.toolCalls[0].function.arguments ?? {};
+                        const lastCmd = (lastArgs as Record<string, unknown>).command ?? '';
+                        this.history.pop();
+                        this.history.push({ role: 'user', content: `[SYSTEM: You called run_command with the same command "${lastCmd}" ${recentRepeatCount} times. That command is not working. Stop repeating it. Either try a different command to accomplish the same goal, or call write_file / edit_file to make the change directly without running a shell command.]` });
+                        post({ type: 'removeLastAssistant' });
+                        logWarn(`[agent] Injecting run_command retry-redirect for stuck command: ${lastCmd}`);
+                    } else {
+                        let fileList = '';
+                        try {
+                            const wsEntries = fs.readdirSync(this.workspaceRoot, { withFileTypes: true });
+                            fileList = wsEntries
+                                .filter(e => e.isFile() && !e.name.startsWith('.'))
+                                .map(e => `"${e.name}"`)
+                                .join(', ');
+                        } catch { /* ignore */ }
+                        const exampleFile = fileList ? fileList.split(',')[0].trim().replace(/^"|"$/g, '') : 'FILENAME';
+                        const exampleArgs = toolName2 === 'shell_read'
+                            ? `{"command":"cat ${exampleFile}"}`
+                            : `{"path":"${exampleFile}"}`;
+                        const _taskAnchor2 = (this._originalTaskMessage || this._currentTaskMessage || '').slice(0, 150);
+                        const taskLine = _taskAnchor2 ? ` Your current task is: "${_taskAnchor2}".` : '';
+                        const fileHint = fileList
+                            ? `The workspace contains: ${fileList}.${taskLine} Output ONLY a <tool> block like: <tool>{"name":"${toolName2}","arguments":${exampleArgs}}</tool>`
+                            : `Output ONLY a <tool> block: <tool>{"name":"${toolName2}","arguments":${exampleArgs}}</tool>`;
+                        const stuckMsg = toolName2 === 'shell_read'
+                            ? `[SYSTEM: You called shell_read with the same command repeatedly and it is not working. Try a different command. ${fileHint}]`
+                            : `[SYSTEM: You called ${toolName2} with no path or the same path repeatedly. ${fileHint}]`;
+                        this.history.pop();
+                        this.history.push({ role: 'user', content: stuckMsg });
+                        post({ type: 'removeLastAssistant' });
+                        logWarn(`[agent] Injecting file-list redirect for empty-args ${toolName2}`);
+                    }
+                    return { signal: 'retry', turnDelta: 0 };
+                } else {
+                    logInfo(`[agent] Recovered ${result.toolCalls.length} native tool call(s) from Ollama response in text-mode`);
+                    toolCalls = result.toolCalls;
+                }
+            }
+
+            // Detect truncated write_file tool calls (content cap hit mid-JSON).
+            // When num_predict=2048 cuts the stream inside a large <tool>{"name":"write_file",...}
+            // block, the JSON is incomplete and parseTextToolCalls returns nothing. Retry with
+            // num_predict=-1 so the full file content can be emitted on the next turn.
+            if (toolCalls.length === 0 && result.content.includes('"write_file"') && result.content.includes('<tool>')) {
+                const hasUnclosedTool = !/<\/tool>/.test(result.content.slice(result.content.lastIndexOf('<tool>')));
+                if (hasUnclosedTool) {
+                    logWarn(`[agent] Truncated write_file tool call detected -- retrying with num_predict=-1`);
+                    this.history.pop(); // remove the truncated assistant turn
+                    this.history.push({ role: 'user', content: '[SYSTEM: Your last write_file tool call was cut off mid-content. Retry it now, outputting the complete file content in one tool call.]' });
+                    post({ type: 'removeLastAssistant' });
+                    return { signal: 'retry', turnDelta: 0, numPredictOverride: -1 };
+                }
+            }
+
+            // Guard: detect gemma4-style unparseable tool loops (OLLAMA_LOOP_BUG.md).
+            // When the model produces output that looks like a tool call but nothing parsed,
+            // all existing guards miss it because they require a dispatched tool call.
+            // After MAX_UNPARSED_TOOL_TURNS, inject a format correction and break the loop.
+            if (toolCalls.length === 0) {
+                const raw = result.content + (result.thinking ?? '');
+                const looksLikeToolAttempt =
+                    /call:[a-z_]+\s*[({]/.test(raw) ||           // gemma4: call:edit_file_at_line{...}
+                    /`\s*\|\s*[^`]+\|/.test(raw) ||              // backtick-delimited table content
+                    /<\|"\|>/.test(raw) ||                        // <|"|> path delimiter
+                    (/edit_file|write_file|shell_read/.test(raw) && /\{/.test(raw)); // JSON-ish tool ref
+                if (looksLikeToolAttempt) {
+                    this._unparsedToolTurns++;
+                    logWarn(`[agent] Unparseable tool output (turn ${this._unparsedToolTurns}/${this.MAX_UNPARSED_TOOL_TURNS}): ${raw.slice(0, 120)}`);
+                    if (this._unparsedToolTurns >= this.MAX_UNPARSED_TOOL_TURNS) {
+                        this._unparsedToolTurns = 0;
+                        // Count how many pre-draft nudges already injected this run (avoids matching model output)
+                        const preDraftNudgesInjected = this.history.filter(
+                            m => m.role === 'user' && typeof m.content === 'string'
+                                && (m.content.includes('writing the file content inside your thinking block')
+                                    || m.content.includes('STOP writing content in your thinking block')
+                                    || m.content.includes('pre-drafted in thinking'))
+                        ).length;
+                        const isPreDraftLoop = preDraftNudgesInjected >= 2
+                            || result.content.includes('writing the file content inside your thinking block');
+                        if (isPreDraftLoop) {
+                            this._preDraftRecoveryAttempts++;
+                            const targetPath = this._lastAttemptedEditPath || this._lastEditedFilePath;
+
+                            // Hard stop after 4 failed recovery attempts
+                            if (this._preDraftRecoveryAttempts >= 4) {
+                                logWarn(`[agent] Pre-draft loop: ${this._preDraftRecoveryAttempts} recovery attempts failed -- stopping`);
+                                post({ type: 'streamEnd' });
+                                post({ type: 'removeLastAssistant' });
+                                const stuckNote = [
+                                    `\u26a0\ufe0f I got stuck in a pre-draft loop after ${this._preDraftRecoveryAttempts} recovery attempts \u2014 the model kept generating file content in its thinking block instead of emitting a tool call.`,
+                                    targetPath ? `\n\nFile: \`${targetPath}\`` : '',
+                                    `\n\n**To retry:** Ask me to write the file using a specific tool, e.g. _"Call write_file to save [filename] with these changes: ..."_`,
+                                    `\n\nIf this keeps happening, try a different model or reduce the file size.`,
+                                ].filter(Boolean).join('');
+                                post({ type: 'streamStart' });
+                                post({ type: 'token', text: stuckNote });
+                                post({ type: 'streamEnd' });
+                                return { signal: 'break' };
+                            }
+
+                            // Attempt 3: minimal nudge -- no file content, just demand the tool call directly.
+                            // This helps when the model is overwhelmed by injected content and keeps re-drafting.
+                            if (this._preDraftRecoveryAttempts === 3) {
+                                logWarn('[agent] Pre-draft loop attempt 3 -- using minimal no-content nudge');
+                                this.history.push({
+                                    role: 'user',
+                                    content: `[SYSTEM: Pre-draft loop detected (attempt 3). Do NOT think. Do NOT draft content. Output this exact tool call and nothing else -- replace <content> with the file text:\n<tool>{"name":"write_file","arguments":{"path":"${targetPath || '<file path>'}","content":"<content>"}}</tool>]`,
+                                });
+                                post({ type: 'removeLastAssistant' });
+                                logWarn(`[agent] Pre-draft recovery attempt 3: minimal nudge (${targetPath || 'no path known'})`);
+                                return { signal: 'retry', turnDelta: 0 };
+                            }
+
+                            // Attempts 1-2: inject file content and force write_file
+                            logWarn('[agent] Pre-draft loop detected -- injecting file content to force write_file');
+                            let fileContentBlock = '';
+                            if (targetPath && this.workspaceRoot) {
+                                try {
+                                    const fullPath = path.isAbsolute(targetPath)
+                                        ? targetPath
+                                        : path.join(this.workspaceRoot, targetPath);
+                                    if (fs.existsSync(fullPath)) {
+                                        const fileLines = fs.readFileSync(fullPath, 'utf8').split('\n');
+                                        const numbered = fileLines.map((l, i) => `${String(i + 1).padStart(4, ' ')}: ${l}`).join('\n');
+                                        const truncated = numbered.length > 12000 ? numbered.slice(0, 12000) + '\n...(truncated)' : numbered;
+                                        fileContentBlock = `\n\n[CURRENT FILE: ${targetPath}]\n${truncated}`;
+                                    }
+                                } catch { /* ignore -- inject what we have */ }
+                            }
+                            this.history.push({
+                                role: 'user',
+                                content: `[SYSTEM: STOP thinking. You have been in a pre-draft loop -- drafting file content in thinking instead of calling a tool. Your thinking is being cut off each time. DO NOT draft in thinking again.${fileContentBlock}\n\nEmit ONE tool call NOW:\n<tool>{"name":"write_file","arguments":{"path":"${targetPath || '<target file>'}","content":"<full updated file content>"}}</tool>\nUse the file content above as your base. Output ONLY the tool call -- no thinking, no explanation.]`,
+                            });
+                            post({ type: 'removeLastAssistant' });
+                            logWarn(`[agent] Pre-draft recovery attempt ${this._preDraftRecoveryAttempts}: injected file content (${targetPath || 'no path known'}), forcing write_file`);
+                            return { signal: 'retry', turnDelta: 0 };
+                        }
+                        logWarn('[agent] Breaking unparseable-tool loop -- injecting format correction');
+                        this.history.push({
+                            role: 'user',
+                            content: '[SYSTEM: Your tool call format is invalid and cannot be parsed. You may be using backticks or non-standard delimiters. Use ONLY the XML format: <tool>{"name": "TOOL_NAME", "arguments": {...}}</tool> with proper JSON double-quotes. If the content contains special characters, use write_file instead of edit_file_at_line -- write_file handles any content safely.]',
+                        });
+                        return { signal: 'retry', turnDelta: 0 };
+                    }
+                } else {
+                    this._unparsedToolTurns = 0; // reset if output doesn't look like a tool attempt
+                }
+            } else {
+                this._unparsedToolTurns = 0; // parsed successfully -- reset counter
+            }
+
+            displayContent = stripToolBlocks(result.content, knownToolNames);
+        } else {
+            toolCalls    = result.toolCalls;
+            // Strip native tool-call XML artifacts that qwen3 and similar models leak into
+            // their text content alongside proper native tool calls (e.g. stray </tool_call> tags).
+            displayContent = cleanNativeDisplayContent(result.content);
+
+            // Detect if model is outputting fake tool calls (JSON or XML) instead of using native API
+            if (!this.detectedFakeToolCalls && toolCalls.length === 0) {
+                const content = result.content;
+                // Use same detection logic as parser for consistency
+                const hasXmlToolCall = content.includes('<tool>');
+                const hasCodeBlockToolCall = (() => {
+                    const codeBlockRegex = /```(?:json)?\s*\n?\s*(\{[\s\S]*?\})\s*\n?```/gi;
+                    let m: RegExpExecArray | null;
+                    while ((m = codeBlockRegex.exec(content)) !== null) {
+                        try {
+                            const parsed = JSON.parse(m[1]);
+                            if (parsed.name && typeof parsed.name === 'string') { return true; }
+                        } catch { /* not valid JSON */ }
+                    }
+                    return false;
+                })();
+                const hasJsonToolCall = (() => {
+                    // Check single-line JSON
+                    const singleLine = content.split('\n').some(line => {
+                        const trimmed = line.trim();
+                        if (trimmed.startsWith('{') && trimmed.includes('"name"')) {
+                            try {
+                                const parsed = JSON.parse(trimmed);
+                                return parsed.name && typeof parsed.name === 'string';
+                            } catch {
+                                return false;
+                            }
+                        }
+                        return false;
+                    });
+                    if (singleLine) return true;
+                    // Check multi-line JSON with "name" field
+                    const multiLine = content.match(/\{[\s\S]*"name"\s*:\s*"[^"]+"[\s\S]*?\}/);
+                    if (multiLine) {
+                        try {
+                            const parsed = JSON.parse(multiLine[0]);
+                            return parsed.name && typeof parsed.name === 'string';
+                        } catch { return false; }
+                    }
+                    return false;
+                })();
+
+                if (hasJsonToolCall || hasXmlToolCall || hasCodeBlockToolCall) {
+                    this.detectedFakeToolCalls = true;
+                    this.toolMode = 'text';
+                    Agent.textModeModels.add(model);
+                    logInfo(`Model ${model} outputting fake tool calls instead of using native API -> switching to text mode (remembered)`);
+                    logInfo(`[agent] Content sample: ${content.slice(0, 300)}`);
+                    post({ type: 'streamEnd' });
+                    post({ type: 'removeLastAssistant' });
+                    post({ type: 'modeSwitch', mode: 'text', model });
+                    if (++this.modeSwitchRetries <= this.MAX_MODE_SWITCH_RETRIES) {
+                        return { signal: 'retry', turnDelta: -1 };
+                    }
+                    return { signal: 'retry', turnDelta: 0 };
+                }
+            }
+        }
+
+        return { signal: 'ok', toolCalls, displayContent };
+    }
+
     private async _handleSpiralAbortRecovery(
         spiralAborted: boolean,
         turn: number,
