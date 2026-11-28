@@ -60,3 +60,91 @@ export class AgentToolDispatcher {
 export function createToolDispatcher(agent: AgentWithToolExecution): AgentToolDispatcher {
     return new AgentToolDispatcher(agent);
 }
+
+// ── ToolRegistry (Phase 6.2) ──────────────────────────────────────────────────
+
+/** Handler function type for a registered tool. */
+export type ToolHandler = (args: Record<string, unknown>) => Promise<string>;
+
+/**
+ * Registry-based ToolDispatcher.
+ *
+ * Holds a map of `toolName → ToolHandler` and routes dispatch() calls
+ * to the registered handler. Unknown tools are routed to a fallback
+ * dispatcher (default: throws an error).
+ *
+ * This enables adding/removing tools at runtime without modifying the
+ * turn loop or the Agent class. Phase 4+ per-tool extractions will
+ * register individual handlers here rather than extending the monolithic
+ * executeTool() switch.
+ *
+ * Usage:
+ *   const registry = new ToolRegistry();
+ *   registry.register('read_file', async ({ path }) => readFile(path as string));
+ *   registry.register('write_file', async ({ path, content }) => writeFile(...));
+ *   const result = await registry.dispatch('read_file', { path: 'foo.ts' });
+ */
+export class ToolRegistry {
+    private readonly _handlers = new Map<string, ToolHandler>();
+    private _fallback: ((toolName: string, args: Record<string, unknown>) => Promise<string>) | null = null;
+
+    /**
+     * Register a handler for a tool name.
+     * Re-registering overwrites the previous handler.
+     */
+    register(toolName: string, handler: ToolHandler): this {
+        this._handlers.set(toolName, handler);
+        return this;
+    }
+
+    /**
+     * Unregister a tool handler.
+     * After unregistering, calls to that tool name fall through to the fallback.
+     */
+    unregister(toolName: string): this {
+        this._handlers.delete(toolName);
+        return this;
+    }
+
+    /**
+     * Set a fallback dispatcher for tools not in the registry.
+     * If no fallback is set, dispatching an unknown tool throws an error.
+     */
+    setFallback(fallback: (toolName: string, args: Record<string, unknown>) => Promise<string>): this {
+        this._fallback = fallback;
+        return this;
+    }
+
+    /** Returns the list of registered tool names. */
+    registeredTools(): string[] {
+        return [...this._handlers.keys()];
+    }
+
+    /** Returns true if a handler is registered for the given tool name. */
+    has(toolName: string): boolean {
+        return this._handlers.has(toolName);
+    }
+
+    async dispatch(toolName: string, args: Record<string, unknown>): Promise<string> {
+        const handler = this._handlers.get(toolName);
+        if (handler) {
+            return handler(args);
+        }
+        if (this._fallback) {
+            return this._fallback(toolName, args);
+        }
+        throw new Error(`ToolRegistry: no handler registered for tool "${toolName}"`);
+    }
+}
+
+/**
+ * Factory: create a ToolRegistry pre-wired with an AgentToolDispatcher fallback.
+ * Any tool not in the registry is routed to the agent's existing executeTool logic.
+ * This allows incremental migration: register extracted tools, leave the rest as fallback.
+ */
+export function createToolRegistry(fallbackAgent: AgentWithToolExecution): ToolRegistry {
+    const registry = new ToolRegistry();
+    const fallbackDispatcher = new AgentToolDispatcher(fallbackAgent);
+    registry.setFallback((toolName, args) => fallbackDispatcher.dispatch(toolName, args));
+    return registry;
+}
