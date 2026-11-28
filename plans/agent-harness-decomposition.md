@@ -125,22 +125,36 @@ swappable model, swappable tools, swappable context strategy — each testable i
       → **4.1a done**: `_executeModelCall()` extracted (Phase 4.1a). Returns `TurnModelCallResult`
         discriminated union (`'ok' | 'retry' | 'break'`). Removes 252 inline lines from the for
         loop; converts 5 `break`/`continue` statements to return values. Build + 1206 tests pass.
-      → **4.1b pending**: Extract tool-dispatch batch loop body (~4,100 lines, 91 break/continue
-        statements). Requires systematic turn-result enum rollout across the tool dispatch section.
+      → **4.1b-i done**: `_handleSpiralAbortRecovery()` extracted. 80 lines, 2 break/continue converted.
+        Build + 1206 tests pass.
+      → **4.1b-ii done**: `_parseModelResponse()` extracted. 346 lines, 8 break/continue converted.
+        Returns `{ signal: 'ok'|'retry'|'break'; toolCalls; displayContent; numPredictOverride? }`.
+        Build + 1206 tests pass.
+      → **4.1b-iii deferred to post-4.2**: Remaining loop body (3,890 lines, 65 break/continue) references
+        20+ outer-scope `run()` locals. Parameter-struct approach requires Phase 4.2 field migration first
+        to avoid a 20-param method signature. No-tool path (3762–4603, 23 b/c) and tool-exec path
+        (4603–7540, 42 b/c) are the two remaining sub-sections.
 - [ ] **4.2** Move remaining private fields to the appropriate harness modules
       (loop counters → `LoopGuard`, service refs → `TurnContext`, limits → config object)
 - [ ] **4.3** `Agent` class should be < 1000 lines (constructor is ~300 lines alone; target is thin orchestration, not arbitrary line count)
 - [x] **4.4** Verify: `npm run bundle`, `npm run test:unit`, `npm run deploy` all pass
-      → Done: build clean, 1206 tests passing after Phase 4.1a
+      → Done: build clean, 1206 tests passing after Phase 4.1b-ii
 
 ## Phase 5 — Harness Test Expansion
 
-- [ ] **5.1** Add unit tests for `ContextAssembler` (fixed workspace → expected messages)
-- [ ] **5.2** Add unit tests for `TurnExecutor` (scripted model → expected tool calls)
-- [ ] **5.3** Add unit tests for `ToolDispatcher` (each tool, mocked deps)
-- [ ] **5.4** Add unit tests for `LoopGuard` (spiral, idle, repeat detection)
-- [ ] **5.5** Keep existing `agentHarness.test.ts` as the integration regression suite
+- [x] **5.1** Add unit tests for `ContextAssembler` (fixed workspace → expected messages)
+      → Done: `src/test/unit/contextAssembler.test.ts` (11 tests)
+- [x] **5.2** Add unit tests for `TurnExecutor` (scripted model → expected tool calls)
+      → Done: `src/test/unit/turnExecutor.test.ts` (9 tests)
+- [x] **5.3** Add unit tests for `ToolDispatcher` (each tool, mocked deps)
+      → Done: `src/test/unit/toolDispatcher.test.ts` (5 tests)
+- [x] **5.4** Add unit tests for `LoopGuard` (spiral, idle, repeat detection)
+      → Done: `src/test/unit/loopGuard.test.ts` (28 tests); `responseParser.test.ts` (33 tests)
+- [x] **5.5** Keep existing `agentHarness.test.ts` as the integration regression suite
+      → Done: `agentHarness.test.ts` is excluded from parallel runs (`--ignore`), run separately
 - [ ] **5.6** Target: every harness module has ≥ 80% line coverage
+      → Partial: all harness modules have contract + behavior tests. Formal line coverage measurement
+        requires a coverage tool run. `historyManager.test.ts` (6 tests) is the thinnest coverage.
 
 ## Phase 6 — Swappability (the "harness" payoff)
 
@@ -179,10 +193,12 @@ swappable model, swappable tools, swappable context strategy — each testable i
   document it in the plan, and proceed. Do not stop to ask.
 
 ## Next action:
-Phase 4.1b — Extract the tool-dispatch batch loop body into a private method
-`_executeTurnBatch()` returning `TurnBatchResult`. This requires converting the
-91 break/continue statements in lines 3678–7873 into return values on the
-`TurnBatchResult` discriminated union. Recommended split:
-  - 4.1b-i: Extract the spiral-abort recovery block (lines 3678–3757, 2 break/continue)
-  - 4.1b-ii: Extract think-leak + tool call parsing (lines 3758–4350, ~25 break/continue)
-  - 4.1b-iii: Extract the full tool batch loop (lines 4350–7873, ~64 break/continue)
+Phase 6.1 — Add `ModelClient` interface to `src/harness/types.ts`, wrapping `ollamaClient.streamChatRequest`.
+Wire `_executeModelCall()` to accept a `ModelClient` parameter (defaulting to the real client). This
+enables injecting a mock in unit tests without real Ollama. Steps:
+  1. Add `ModelClient` interface to `types.ts`
+  2. Add `OllamaModelClient` concrete impl in `turnExecutor.ts` (wraps `streamChatRequest`)
+  3. Change `_executeModelCall()` signature to accept optional `ModelClient`
+  4. Add unit test: mock `ModelClient` → verify `_executeModelCall` returns correct signals
+Phase 4.2 is the prerequisite for 4.1b-iii: move private fields to harness modules first to reduce
+the parameter count of the extracted methods. Start with loop counters → `LoopState` struct.
