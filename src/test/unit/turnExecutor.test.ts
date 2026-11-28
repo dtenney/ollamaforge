@@ -5,7 +5,8 @@
  */
 
 import * as assert from 'assert';
-import { AgentTurnExecutor, createTurnExecutor, type AgentRunnable } from '../../harness/turnExecutor';
+import * as sinon from 'sinon';
+import { AgentTurnExecutor, createTurnExecutor, OllamaModelClient, createModelClient, type AgentRunnable } from '../../harness/turnExecutor';
 
 // ── Mock agent ────────────────────────────────────────────────────────────────
 
@@ -100,5 +101,94 @@ describe('createTurnExecutor', () => {
         const executor = createTurnExecutor(agent);
         const result = await executor.execute('test', 'llama3', () => {});
         assert.strictEqual(result.finalText, 'result');
+    });
+});
+
+// ── OllamaModelClient ─────────────────────────────────────────────────────────
+
+describe('OllamaModelClient', () => {
+    let streamStub: sinon.SinonStub;
+    let fetchModelsStub: sinon.SinonStub;
+
+    // Dynamically require the ollamaClient module so we can stub it
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const ollamaClient = require('../../ollamaClient') as typeof import('../../ollamaClient');
+
+    beforeEach(() => {
+        streamStub = sinon.stub(ollamaClient, 'streamChatRequest').resolves({
+            content: 'mocked response',
+            thinking: '',
+            toolCalls: [],
+            avgLogprob: -0.1,
+        } as import('../../ollamaClient').StreamResult);
+        fetchModelsStub = sinon.stub(ollamaClient, 'fetchModels').resolves(['model-a', 'model-b']);
+    });
+
+    afterEach(() => {
+        sinon.restore();
+    });
+
+    it('delegates stream() to streamChatRequest with correct args', async () => {
+        const client = new OllamaModelClient();
+        const messages = [{ role: 'user' as const, content: 'hello' }];
+        const onToken = sinon.stub();
+        const result = await client.stream(messages, 'test-model', onToken);
+
+        assert.ok(streamStub.calledOnce);
+        const [calledModel, calledMessages, calledTools] = streamStub.firstCall.args;
+        assert.strictEqual(calledModel, 'test-model');
+        assert.deepStrictEqual(calledMessages, messages);
+        assert.deepStrictEqual(calledTools, []);
+        assert.strictEqual(result.content, 'mocked response');
+    });
+
+    it('passes tools option to streamChatRequest', async () => {
+        const client = new OllamaModelClient();
+        const tools = [{ type: 'function', function: { name: 'read_file' } }];
+        await client.stream([], 'model', () => {}, { tools });
+
+        const [, , calledTools] = streamStub.firstCall.args;
+        assert.deepStrictEqual(calledTools, tools);
+    });
+
+    it('passes num_predict option as numPredict', async () => {
+        const client = new OllamaModelClient();
+        await client.stream([], 'model', () => {}, { num_predict: 512 });
+
+        const [, , , , , calledOptions] = streamStub.firstCall.args;
+        assert.strictEqual(calledOptions?.numPredict, 512);
+    });
+
+    it('passes stopRef option to streamChatRequest', async () => {
+        const client = new OllamaModelClient();
+        const stopRef = { stop: false };
+        await client.stream([], 'model', () => {}, { stopRef });
+
+        const [, , , , calledStopRef] = streamStub.firstCall.args;
+        assert.strictEqual(calledStopRef, stopRef);
+    });
+
+    it('uses fresh stopRef when none provided', async () => {
+        const client = new OllamaModelClient();
+        await client.stream([], 'model', () => {});
+
+        const [, , , , calledStopRef] = streamStub.firstCall.args;
+        assert.strictEqual(calledStopRef.stop, false);
+    });
+
+    it('listModels() delegates to fetchModels', async () => {
+        const client = new OllamaModelClient();
+        const models = await client.listModels();
+        assert.deepStrictEqual(models, ['model-a', 'model-b']);
+        assert.ok(fetchModelsStub.calledOnce);
+    });
+});
+
+// ── createModelClient ─────────────────────────────────────────────────────────
+
+describe('createModelClient', () => {
+    it('returns an OllamaModelClient instance', () => {
+        const client = createModelClient();
+        assert.ok(client instanceof OllamaModelClient);
     });
 });

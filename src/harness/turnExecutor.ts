@@ -14,7 +14,8 @@
  * The ToolDispatcher interface is also defined here (Phase 3 will implement it).
  */
 
-import type { TurnContext, TurnResult } from './types';
+import type { TurnContext, TurnResult, ModelClient } from './types';
+import type { OllamaMessage, StreamResult } from '../ollamaClient';
 import type { PostFn } from '../memoryNudge';
 
 // ── ToolDispatcher ────────────────────────────────────────────────────────────
@@ -114,4 +115,48 @@ export class AgentTurnExecutor implements TurnExecutor {
  */
 export function createTurnExecutor(agent: AgentRunnable): TurnExecutor {
     return new AgentTurnExecutor(agent);
+}
+
+// ── OllamaModelClient ─────────────────────────────────────────────────────────
+
+/**
+ * Concrete ModelClient backed by ollamaClient.streamChatRequest.
+ *
+ * This is the Phase 6.1 implementation — the real Ollama backend wrapped
+ * behind the ModelClient interface so it can be swapped in tests.
+ *
+ * Usage:
+ *   const client = new OllamaModelClient();
+ *   const result = await client.stream(messages, model, onToken);
+ */
+export class OllamaModelClient implements ModelClient {
+    async stream(
+        messages: OllamaMessage[],
+        model: string,
+        onToken: (token: string) => void,
+        options?: { temperature?: number; top_p?: number; num_predict?: number; tools?: unknown[]; stopRef?: { stop: boolean; destroy?: () => void } },
+    ): Promise<StreamResult> {
+        // Lazy-import to avoid circular dep at module load time
+        const { streamChatRequest } = await import('../ollamaClient');
+        return streamChatRequest(
+            model,
+            messages,
+            options?.tools ?? [],
+            onToken,
+            options?.stopRef ?? { stop: false },
+            options?.num_predict !== undefined ? { numPredict: options.num_predict } : undefined,
+        );
+    }
+
+    async listModels(): Promise<string[]> {
+        const { fetchModels } = await import('../ollamaClient');
+        return fetchModels();
+    }
+}
+
+/**
+ * Factory: create the default (real Ollama) ModelClient.
+ */
+export function createModelClient(): ModelClient {
+    return new OllamaModelClient();
 }
