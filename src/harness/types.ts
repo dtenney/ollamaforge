@@ -156,7 +156,7 @@ export interface LoopState {
     runStartHistoryLen: number;
     runOutcome: string;
     wasReviewTask: boolean;
-    filesAutoReadThisRun: string[];
+    filesAutoReadThisRun: Set<string>;
     lastBatchWasReadOnly: boolean;
     preDraftRecoveryAttempts: number;
     nativeRecoverySuppressCount: number;
@@ -358,7 +358,7 @@ export interface ToolDispatchContext {
     compactionRatios: number[];
     runOutcome: string;
     wasReviewTask: boolean;
-    filesAutoReadThisRun: string[];
+    filesAutoReadThisRun: Set<string>;
     lastBatchWasReadOnly: boolean;
     preDraftRecoveryAttempts: number;
     nativeRecoverySuppressCount: number;

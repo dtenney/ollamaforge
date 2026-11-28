@@ -11,25 +11,17 @@
  * Current implementation: AgentTurnExecutor wraps an Agent instance and
  * delegates run() to it. Full loop extraction happens in Phase 4 (Slim Down Agent).
  *
- * The ToolDispatcher interface is also defined here (Phase 3 will implement it).
+ * Also provides OllamaModelClient (Phase 6.1) wrapping streamChatRequest behind the
+ * ModelClient interface from types.ts.
  */
 
 import type { TurnContext, TurnResult, ModelClient } from './types';
 import type { OllamaMessage, StreamResult } from '../ollamaClient';
 import type { PostFn } from '../memoryNudge';
 
-// ── ToolDispatcher ────────────────────────────────────────────────────────────
-
-/**
- * Interface for dispatching tool calls within a turn.
- * The turn loop calls dispatch() for each tool; the implementation routes
- * to per-tool handlers. Phase 3 will provide a concrete ToolDispatcherImpl.
- */
-export interface ToolDispatcher {
-    dispatch(toolName: string, args: Record<string, unknown>): Promise<string>;
-}
-
 // ── TurnExecutor ──────────────────────────────────────────────────────────────
+// Note: ToolDispatcher interface is defined in harness/types.ts (canonical).
+// The AgentToolDispatcher concrete impl is in harness/toolDispatcher.ts.
 
 /**
  * Interface for executing a single agent turn (call model → parse → dispatch tools → loop).

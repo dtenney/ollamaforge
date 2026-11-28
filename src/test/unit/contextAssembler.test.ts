@@ -162,7 +162,7 @@ function makeTurnContext(overrides?: Partial<TurnContext>): TurnContext {
             runStartHistoryLen: 2,
             runOutcome: '',
             wasReviewTask: false,
-            filesAutoReadThisRun: [],
+            filesAutoReadThisRun: new Set<string>(),
             lastBatchWasReadOnly: false,
             preDraftRecoveryAttempts: 0,
             nativeRecoverySuppressCount: 0,

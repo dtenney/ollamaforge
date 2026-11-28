@@ -3,8 +3,8 @@
  *
  * Phase 3.1 of the harness decomposition.
  *
- * This module defines the ToolDispatcherImpl class that implements the
- * ToolDispatcher interface from turnExecutor.ts, delegating to Agent.executeTool().
+ * This module defines the AgentToolDispatcher facade (and ToolRegistry) that implement
+ * the ToolDispatcher interface from types.ts, delegating to Agent.executeTool().
  *
  * The interface contract is what matters for Phase 3 — it allows the dispatcher
  * to be injected/mocked in tests and future implementations to fully decouple
