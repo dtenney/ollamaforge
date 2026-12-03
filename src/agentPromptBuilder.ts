@@ -249,6 +249,11 @@ When the user says "remember", "save to memory", "add to memory", "note that", o
 Tiers: 0=infrastructure (IPs, ports, paths, URLs), 1=tools/frameworks/languages, 2=current work/decisions, 3=conventions/workflows, 4=past solutions.
 One atomic fact per call. Multiple facts = multiple calls. Never save passwords or tokens.
 Stale correction: if a tool result contradicts a memory entry, delete the old one and write the corrected fact.
+When saving, set the kind: workflow (repeatable procedure), correction (fix for a mistake), debugging_pattern (diagnostic path), gotcha (trap/pitfall), convention (project rule), or fact (default).
+
+## Memory -- recall before acting (always active)
+Before starting a non-trivial task, call memory_search with 2-3 keywords from the task (a tool name, file, error string). Apply relevant memories. If a memory conflicts with the user's instructions or repo docs, follow the user and the docs, and mention the conflict in one line.
+When a recalled memory changes what you do, cite it: "Using memory [id]: <one-line summary>". This makes memory use visible and auditable.
 `;
 
     // Auto-save: additionally save facts silently as the agent discovers them (requires config opt-in).

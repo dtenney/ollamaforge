@@ -40,6 +40,17 @@ export interface MemoryEntry {
     sourceTool?: string;
     /** Conversation/session ID that produced this entry. */
     sourceConversationId?: string;
+    // ── Memory kind (agent-beacon-inspired) ───────────────────────────────────
+    /**
+     * What kind of knowledge this entry holds.
+     * - workflow: a repeatable procedure or sequence of steps
+     * - correction: a fix for a mistake the agent (or user) made
+     * - debugging_pattern: a diagnostic path that resolved a non-obvious issue
+     * - gotcha: a trap or pitfall that is easy to fall into
+     * - convention: a project-specific rule or standard
+     * - fact: a simple declarative fact (default)
+     */
+    kind?: 'workflow' | 'correction' | 'debugging_pattern' | 'gotcha' | 'convention' | 'fact';
 }
 
 export interface MemoryCore {
