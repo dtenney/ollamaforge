@@ -177,7 +177,9 @@ export function scanDiff(diff: string): PatternHit[] {
         // Track line numbers from hunk headers
         const hunk = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
         if (hunk) {
-            lineNum = parseInt(hunk[1], 10);
+            // Hunk header says the first content line is line N.
+            // We increment before processing, so start at N-1.
+            lineNum = parseInt(hunk[1], 10) - 1;
             continue;
         }
         // Only scan added lines
