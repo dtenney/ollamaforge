@@ -52,6 +52,11 @@ const MODEL_CONTEXT_LIMITS: Record<string, number> = {
     'qwen3.8:27b-49k': 49152,
     'qwen3.8:27b-64k': 65536,
     'qwen3.8:27b-128k': 131072,
+
+    // Qwen4 models (native 1M context window)
+    'qwen4': 1048576,
+    'qwen4:35b-a3b': 1048576,
+    'qwen4:35b-a3b-q4_K_M': 1048576,
     
     // Phi models
     'phi': 2048,

@@ -1024,7 +1024,11 @@ export class Agent {
      * No detection round-trip needed -- go straight to text-mode silently.
      */
     private static readonly KNOWN_TEXT_MODE_FAMILIES = [
-        'qwen',
+        // Qwen1/2/2.5 do NOT support native tool calling in Ollama.
+        // Qwen3+ (including qwen3, qwen3.5, qwen3.6, qwen3.8, qwen4) DO support tools.
+        'qwen1',
+        'qwen2',
+        'qwen2.5',
         'deepseek-coder',
         'deepseek-r',
         'codellama',

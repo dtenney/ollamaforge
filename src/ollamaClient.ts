@@ -243,15 +243,17 @@ export function streamChatRequest(
         // Auto-enable thinking for models with native chain-of-thought support,
         // even if the user hasn't explicitly toggled it.
         const modelLower = model.toLowerCase();
-        const modelSupportsThinking = /qwen3|deepseek-r1|deepseek-r2|gemma4|phi4-reasoning/.test(modelLower);
+        const modelSupportsThinking = /qwen3|qwen4|deepseek-r1|deepseek-r2|gemma4|phi4-reasoning/.test(modelLower);
         const thinkingEnabled = cfg.enableThinking || modelSupportsThinking;
         if (thinkingEnabled) {
             // `think` is a top-level Ollama parameter, NOT inside options{} — sending it inside options
             // causes "invalid option provided: think" warnings in Ollama logs (OLLAMA_LOOP_BUG.md).
             // For Qwen3.8+, `think` also accepts effort levels: "low", "medium", "high".
             // Map our config value ("xhigh" → "high"; empty → true for on/off compat).
-            const thinkValue: string | boolean = (cfg.reasoningEffort && /qwen3/i.test(modelLower))
-                ? (cfg.reasoningEffort === 'xhigh' ? 'high' : cfg.reasoningEffort)
+            // Qwen3 supports: "low", "medium", "high" (no "xhigh").
+            // Qwen4 supports: "xhigh", "high", "low", "off".
+            const thinkValue: string | boolean = (cfg.reasoningEffort && /qwen3|qwen4/i.test(modelLower))
+                ? (cfg.reasoningEffort === 'xhigh' && !/qwen4/i.test(modelLower) ? 'high' : cfg.reasoningEffort)
                 : true;
             (payload as Record<string, unknown>).think = thinkValue;
             // Accuracy over speed: use lower temperature when thinking is on.
