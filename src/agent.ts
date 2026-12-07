@@ -8526,6 +8526,13 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
         if (this._filesChangedThisRun.length === 0) {
             return false;
         }
+        // Skip if ALL changed files are bookkeeping/docs — plans, memory, .ollamaforge/, markdown notes.
+        // These are never shippable artifacts and should not trigger a git/deploy nudge.
+        const BOOKKEEPING_RE = /(?:^|\/)(?:plans\/[^/]+\.md|\.ollamaforge\/|memory\/[^/]+\.md|MEMORY\.md)$/i;
+        const sourceFiles = this._filesChangedThisRun.filter(f => !BOOKKEEPING_RE.test(f.replace(/\\/g, '/')));
+        if (sourceFiles.length === 0) {
+            return false;
+        }
         // Skip if the user's message already covered git/deploy
         const _taskMsgLower = (this._currentTaskMessage ?? '').toLowerCase();
         if (/\b(git|push|deploy|commit|deploy\.sh)\b/.test(_taskMsgLower)) {
