@@ -18,6 +18,20 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
 
+/** Convert MSYS-style paths (/c/Users/...) to Windows paths (C:\Users\...) on Windows.
+ *  MSYS paths are used by Git Bash and other Unix-like environments on Windows. */
+function normalizeMsysPath(p: string): string {
+    if (process.platform !== 'win32') { return p; }
+    // Match /c/, /d/, etc. at the start (MSYS drive notation)
+    const match = p.match(/^\/([a-z])\//i);
+    if (match) {
+        const drive = match[1].toUpperCase();
+        const rest = p.slice(3).replace(/\//g, '\\');
+        return `${drive}:\\${rest}`;
+    }
+    return p;
+}
+
 /** Hard-block list of OS system directories. Normalised to forward slashes +
  *  lower-case before comparison so it works on both Unix and Windows. */
 export function isOsProtectedPath(full: string): boolean {
@@ -37,7 +51,7 @@ export function isOsProtectedPath(full: string): boolean {
 /** Resolve `rel` against `root` and throw if it escapes the workspace, either
  *  directly or via a symlink. Returns the resolved absolute path. */
 export function safePath(root: string, rel: string): string {
-    const full = path.resolve(root, rel);
+    const full = path.resolve(root, normalizeMsysPath(rel));
     // Normalize slashes + case on Windows — models often pass forward slashes while
     // vscode.workspace.workspaceFolders[0].uri.fsPath returns backslashes.
     const normalize = (p: string) => {
@@ -91,7 +105,7 @@ export async function resolvePathWithPolicy(
     try {
         return { path: safePath(workspaceRoot, rawPath) };
     } catch {
-        const absolute = path.resolve(workspaceRoot, rawPath);
+        const absolute = path.resolve(workspaceRoot, normalizeMsysPath(rawPath));
         if (isOsProtectedPath(absolute)) {
             return { blocked: `[${toolName}] Access denied: "${rawPath}" is in an OS-protected directory and cannot be read.` };
         }

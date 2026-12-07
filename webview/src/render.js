@@ -2142,6 +2142,8 @@ function addAskCard(id, question, options, allowFreeText) {
         div.querySelector('.ask-actions').innerHTML = `<span class="confirm-resolved">→ ${escHtml(choice)}</span>`;
         const free = div.querySelector('.ask-free'); if (free) free.remove();
         vscode.postMessage({ command: 'resolveChoice', choice });
+        // Collapse the card once answered so it doesn't linger on screen.
+        setTimeout(() => { div.style.display = 'none'; }, 600);
     }
     div.querySelectorAll('.ask-opt').forEach(btn => btn.addEventListener('click', () => resolve(btn.dataset.opt)));
     const free = div.querySelector('.ask-free');
