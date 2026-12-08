@@ -48,7 +48,15 @@ export interface ToolCallFact {
  *   - `1.` / `2.` numbered steps
  *   - `## Section` headers (group steps)
  */
+/** Steps whose text contains any of these patterns are treated as already done/waived. */
+const DEFERRED_STEP_RE = /\b(DEFERRED|DEFER|HELD|Hold\s*[—–-]|blocked|on hold|TASK CLOSED|user decision|do not (run|deploy|execute) until)\b/i;
+
 export function parsePlanSteps(planText: string): PlanStep[] {
+    // If the plan has a "TASK CLOSED AS DEFERRED" / "TASK DEFERRED" footer, the whole
+    // plan is parked — treat every remaining step as checked so the done-gate never fires.
+    const PLAN_CLOSED_RE = /^TASK\s+(CLOSED|DEFERRED|ON HOLD)\b/im;
+    const planIsClosed = PLAN_CLOSED_RE.test(planText);
+
     const steps: PlanStep[] = [];
     const lines = planText.split('\n');
     let stepIndex = 0;
@@ -61,10 +69,14 @@ export function parsePlanSteps(planText: string): PlanStep[] {
         if (checkboxMatch) {
             const checked = checkboxMatch[1].toLowerCase() === 'x';
             const text = checkboxMatch[2];
+            // Treat explicitly deferred/held/blocked steps as done so the done-gate
+            // does not fire on them. A step is deferred if the plan is globally closed
+            // OR if the step text itself says DEFERRED / HELD / "do not run until".
+            const isDeferred = planIsClosed || DEFERRED_STEP_RE.test(text);
             steps.push({
                 index: stepIndex++,
                 text,
-                checked,
+                checked: checked || isDeferred,
                 filePaths: extractFileRefs(text),
                 commands: extractCommandRefs(text),
                 codeSnippets: extractCodeSnippets(text),
@@ -76,10 +88,11 @@ export function parsePlanSteps(planText: string): PlanStep[] {
         const numberedMatch = trimmed.match(/^\d+[.)]\s*(.+)$/);
         if (numberedMatch) {
             const text = numberedMatch[1];
+            const isDeferred = planIsClosed || DEFERRED_STEP_RE.test(text);
             steps.push({
                 index: stepIndex++,
                 text,
-                checked: false,
+                checked: isDeferred,
                 filePaths: extractFileRefs(text),
                 commands: extractCommandRefs(text),
                 codeSnippets: extractCodeSnippets(text),

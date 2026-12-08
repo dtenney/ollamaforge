@@ -3999,7 +3999,11 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 // Tools called this run — agent is mid-task.
                 const toolsCalledThisRun = this._toolCallsThisRun.length > 0;
                 // This specific turn used only lookup tools (memory, read_file, search) — Q&A answer.
-                const READ_ONLY_TOOL_NAMES = new Set(['memory_search', 'memory_list', 'memory_stats', 'read_file', 'find_files', 'search_files', 'shell_read', 'gather_context', 'workspace_summary']);
+                // Note: shell_read and run_command are NOT included — running shell commands is active
+                // work (git diff, curl, etc.) and should not be classified as a passive Q&A lookup.
+                // Including them caused the dead-end repetition guard to fire when the agent ran a
+                // shell command and then produced planning narration ("Let me pull the diff").
+                const READ_ONLY_TOOL_NAMES = new Set(['memory_search', 'memory_list', 'memory_stats', 'read_file', 'find_files', 'search_files', 'gather_context', 'workspace_summary']);
                 const thisTurnOnlyLookup = toolCalls.length > 0 && toolCalls.every(tc => READ_ONLY_TOOL_NAMES.has(tc.function?.name ?? ''));
                 // All tools called across the ENTIRE run were lookups — this is a pure Q&A run.
                 // The final answer turn will have zero tool calls (model gives the answer), so
@@ -4171,7 +4175,10 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 // to keep working after it already said it was done.
                 if (isLegitimateStop) {
                     // ── Done-gate: block stop if plan has unchecked steps ───────────────
-                    if (this._activePlanFile) {
+                    // Skip done-gate when the agent is stopping to ask the user a question.
+                    // A question = the agent is deliberately handing control back for input —
+                    // the done-gate must not override that and force autonomous continuation.
+                    if (this._activePlanFile && !endsWithQuestion) {
                         try {
                             const fs = await import('fs');
                             const planText = fs.readFileSync(this._activePlanFile, 'utf8');
@@ -8349,8 +8356,14 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
         if (!(endsWithPermissionQuestion || endsWithPhaseHandoff)) {
             return false;
         }
+        // Trust mode: allow the agent to pause for genuine permission-seeking questions.
+        // The user chose Trust (not YOLO) precisely because they want to stay in the loop.
+        // Only YOLO auto-proceeds without waiting for user input.
+        if (this.trustLevel !== 'yolo') {
+            return false;
+        }
         const toolCallHint2 = isTextMode ? ' Output only a <tool> block.' : ' Call the next tool now.';
-        const nudge = `[system: You are in ${this.trustLevel.toUpperCase()} mode. Do NOT ask for permission or offer a choice — pick the next logical action and do it immediately.${toolCallHint2}]`;
+        const nudge = `[system: You are in YOLO mode. Do NOT ask for permission or offer a choice — pick the next logical action and do it immediately.${toolCallHint2}]`;
         // Keep the assistant's summary visible (streaming already rendered it) but append the
         // nudge as a user turn so the model proceeds without waiting for real user input.
         // Do NOT pop the history or call removeLastAssistant — the user already saw the response.
