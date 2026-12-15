@@ -153,18 +153,20 @@ Before executing anything, call task_plan with action="create" and a "steps" arr
     }
 
     // ── 7. Plan-first gate ───────────────────────────────────────────────────
-    const isPlanFirstRequest = /\b(tell\s+me\s+(what|how)|explain\s+(what|how)|before\s+(you\s+)?(proceed|start|making)|what\s+(are|do)\s+you\s+(going|plan)\s+to\s+do|describe\s+(your|the)\s+plan|how\s+would\s+you\s+approach|what'?s\s+your\s+plan)\b/i.test(userMessage);
+    const isPlanFirstRequest =
+        /\b(tell\s+me\s+(what|how)|explain\s+(what|how)|before\s+(you\s+)?(proceed|start|making)|what\s+(are|do)\s+you\s+(going|plan)\s+to\s+do|describe\s+(your|the)\s+plan|how\s+would\s+you\s+approach|what'?s\s+your\s+plan)\b/i.test(userMessage)
+        || /\b(just\s+design|design\s+only|design\s+mode|design\s+it|design\s+this|design\s+the|design\s+a\b|design\s+an?\s+\w|only\s+design|design\s+first|draft\s+(the|a|an)\s+\w|sketch\s+(out|the|a)|wireframe|spec\s+(it|this|the|out)|write\s+(up\s+)?(the\s+)?(spec|design|proposal|plan|approach|architecture)|don'?t\s+(deploy|implement|code|build|run|execute|push|ship)|no\s+(deploy|implementation|coding|running|executing))\b/i.test(userMessage);
     if (isPlanFirstRequest) {
         loop.planFirstMode = true;
-        baseSystemContent += `\n\n## ⛔ PLAN-FIRST MODE — DO NOT MAKE ANY CHANGES YET
-The user has explicitly asked you to explain what you are going to do BEFORE making any changes.
+        baseSystemContent += `\n\n## ⛔ DESIGN-ONLY MODE — DO NOT MAKE ANY CHANGES YET
+The user has explicitly asked you to design or plan ONLY — no implementation, no deployment.
 
 Your job this turn:
 1. Read whatever files you need to understand the task (read_file / search_files are allowed).
-2. Write a clear, numbered plan describing exactly what you will change and why.
-3. End your response with: "Shall I proceed?" — then STOP. Do not call edit_file or write_file.
+2. Write a clear design: architecture decisions, what would change, why, and in what order.
+3. End with: "Shall I proceed with implementation?" — then STOP. Do not call edit_file, write_file, or any deploy commands.
 
-The edit_file and write_file tools are BLOCKED until the user replies with a confirmation ("go ahead", "yes", "do it", "proceed", "looks good", or similar). If you call them now, they will be rejected. Present your plan and wait.`;
+The edit_file and write_file tools are BLOCKED until the user confirms. Present the design and wait.`;
     } else if (loop.planFirstMode && loop.planConfirmed) {
         loop.planFirstMode = false;
         baseSystemContent += `\n\n## ✅ PLAN-FIRST MODE CLEARED

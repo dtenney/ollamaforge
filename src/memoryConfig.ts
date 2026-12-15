@@ -70,8 +70,8 @@ export function getMemoryConfig(): MemoryConfig {
         demotionThresholdDays: config.get<number>('memory.demotionThresholdDays', 30),
         promotionAccessCount: config.get<number>('memory.promotionAccessCount', 5),
         archiveThresholdDays: config.get<number>('memory.archiveThresholdDays', 90),
-        maxContextTokens: config.get<number>('memory.maxContextTokens', 1500),
-        semanticSearchLimit: config.get<number>('memory.semanticSearchLimit', 5),
+        maxContextTokens: config.get<number>('memory.maxContextTokens', 3000),
+        semanticSearchLimit: config.get<number>('memory.semanticSearchLimit', 10),
         fallbackToLocal: config.get<boolean>('memory.fallbackToLocal', true),
         pressureEntryThreshold: config.get<number>('memory.pressureEntryThreshold', 150),
         pressureTokenThreshold: config.get<number>('memory.pressureTokenThreshold', 40000)

@@ -17,7 +17,31 @@ function sendMessage() {
     const text = promptEl.value.trim();
     if (!text || streaming) { return; }
 
-    // Auto-deny any open confirmation cards so the new message proceeds unblocked.
+    // Check if a pending ask_user card exists — if so, the typed text is the answer.
+    const pendingAskCard = document.querySelector('.confirm-card.ask-card:not(.accepted):not(.rejected)');
+    if (pendingAskCard) {
+        // Resolve the ask_user with the typed text; the existing agent loop continues.
+        // Do NOT start a new agent run — the loop is still active waiting for this answer.
+        const choiceId = pendingAskCard.id?.replace(/^ask-/, '');
+        if (choiceId) {
+            vscode.postMessage({ command: 'resolveChoice', choice: text });
+        }
+        pendingAskCard.classList.add('accepted');
+        const actions = pendingAskCard.querySelector('.ask-actions') || pendingAskCard.querySelector('.confirm-actions');
+        if (actions) { actions.innerHTML = `<span class="confirm-resolved">→ ${text.slice(0, 80)}</span>`; }
+        pendingAskCard.style.transition = 'opacity 0.3s ease';
+        pendingAskCard.style.opacity = '0';
+        setTimeout(() => { pendingAskCard.remove(); }, 350);
+        // Show the user's answer as a chat bubble and clear input — but don't send a new message.
+        pushInputHistory(text);
+        addUserMessage(text);
+        promptEl.value = '';
+        autoResize();
+        hideMentionDropdown();
+        return;
+    }
+
+    // Auto-deny any other open confirmation (tool allow/deny) cards.
     document.querySelectorAll('.confirm-card:not(.accepted):not(.rejected)').forEach(card => {
         const confirmId = card.id?.replace(/^confirm-/, '');
         if (confirmId) {

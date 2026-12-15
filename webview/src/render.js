@@ -933,12 +933,9 @@ function showResumeBanner(summary) {
         });
         div.appendChild(btn);
     }
-    const firstMsg = messagesEl.querySelector('.message');
-    if (firstMsg) {
-        messagesEl.insertBefore(div, firstMsg);
-    } else {
-        messagesEl.appendChild(div);
-    }
+    // Insert at the top of the messages container.
+    // insertAdjacentElement('afterbegin') always works regardless of child state.
+    messagesEl.insertAdjacentElement('afterbegin', div);
 }
 
 /**
@@ -2142,8 +2139,11 @@ function addAskCard(id, question, options, allowFreeText) {
         div.querySelector('.ask-actions').innerHTML = `<span class="confirm-resolved">→ ${escHtml(choice)}</span>`;
         const free = div.querySelector('.ask-free'); if (free) free.remove();
         vscode.postMessage({ command: 'resolveChoice', choice });
-        // Collapse the card once answered so it doesn't linger on screen.
-        setTimeout(() => { div.style.display = 'none'; }, 600);
+        // Shrink the card to a compact answered strip, then remove it from the DOM
+        // so it doesn't take up space in the chat history.
+        div.style.transition = 'opacity 0.3s ease';
+        div.style.opacity = '0';
+        setTimeout(() => { div.remove(); }, 350);
     }
     div.querySelectorAll('.ask-opt').forEach(btn => btn.addEventListener('click', () => resolve(btn.dataset.opt)));
     const free = div.querySelector('.ask-free');

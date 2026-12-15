@@ -409,6 +409,7 @@ export class CodeGraph {
                 key TEXT PRIMARY KEY,
                 value TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
         `);
     }
 
@@ -919,82 +920,73 @@ export class CodeGraph {
     crossReferenceMemory(memoryEntries: Array<{ content: string }>): MemoryGraphConflict[] {
         if (!this.ready || memoryEntries.length === 0) return [];
 
-        const conflicts: MemoryGraphConflict[] = [];
-        const fileCache = new Map<string, string | null>();
+        // Cap entries scanned to avoid O(n) DB queries on large memory stores
+        const MAX_ENTRIES = 40;
+        const entries = memoryEntries.length > MAX_ENTRIES
+            ? memoryEntries.slice(-MAX_ENTRIES) // most-recent entries are most relevant
+            : memoryEntries;
 
-        // Extract candidate identifier names from a memory entry
-        // Match camelCase/PascalCase/snake_case names ≥4 chars (shorter = too noisy)
         const SYMBOL_RE = /\b([A-Z][a-zA-Z0-9]{3,}|[a-z][a-zA-Z0-9]{3,}[A-Z][a-zA-Z0-9]*|[a-z_]{4,}[a-z0-9])\b/g;
 
-        for (const entry of memoryEntries) {
-            const candidates = new Set<string>();
-            let m: RegExpExecArray | null;
+        // Collect all candidate symbol names from all entries in one pass
+        // Map: symbolName -> first memory snippet that mentions it
+        const symbolToSnippet = new Map<string, string>();
+        for (const entry of entries) {
             SYMBOL_RE.lastIndex = 0;
+            let m: RegExpExecArray | null;
             while ((m = SYMBOL_RE.exec(entry.content)) !== null) {
-                candidates.add(m[1]);
-            }
-
-            for (const name of candidates) {
-                let node: any;
-                try {
-                    node = this.db.prepare(`
-                        SELECT id, name, file, start_line, end_line, fingerprint
-                        FROM nodes WHERE name = ? OR name LIKE ?
-                        LIMIT 1
-                    `).get(name, `%.${name}`); // also match ClassName.methodName
-                } catch { continue; }
-
-                if (!node || !node.fingerprint) continue;
-
-                // Read current file
-                if (!fileCache.has(node.file)) {
-                    try {
-                        fileCache.set(node.file, fs.readFileSync(node.file, 'utf8'));
-                    } catch {
-                        fileCache.set(node.file, null);
-                    }
-                }
-
-                const source = fileCache.get(node.file);
-                if (source == null) {
-                    conflicts.push({
-                        symbolName: name,
-                        memorySnippet: entry.content.slice(0, 80),
-                        currentFile: node.file,
-                        currentLine: node.start_line,
-                        status: 'gone'
-                    });
-                    continue;
-                }
-
-                const lines = source.split('\n');
-                const currentBody = lines
-                    .slice(Math.max(0, node.start_line - 1), Math.min(lines.length, node.end_line))
-                    .join('\n');
-
-                const storedFp: number[] = JSON.parse(node.fingerprint);
-                const currentFp = minhash(currentBody);
-                const sim = jaccardFromMinhash(storedFp, currentFp);
-
-                if (sim < 0.55) {
-                    conflicts.push({
-                        symbolName: name,
-                        memorySnippet: entry.content.slice(0, 80),
-                        currentFile: node.file,
-                        currentLine: node.start_line,
-                        status: sim < 0.1 ? 'gone' : 'changed'
-                    });
+                if (!symbolToSnippet.has(m[1])) {
+                    symbolToSnippet.set(m[1], entry.content.slice(0, 80));
                 }
             }
         }
 
-        // Deduplicate by symbolName (same symbol may appear in multiple memories)
-        const seen = new Set<string>();
-        return conflicts.filter(c => {
-            if (seen.has(c.symbolName)) return false;
-            seen.add(c.symbolName);
-            return true;
-        });
+        if (symbolToSnippet.size === 0) return [];
+
+        // Single batched query: exact name match only (LIKE '%.name' removed — too slow without index)
+        const names = [...symbolToSnippet.keys()];
+        const MAX_BATCH = 200; // SQLite IN clause limit safety
+        const batchNames = names.slice(0, MAX_BATCH);
+        const placeholders = batchNames.map(() => '?').join(',');
+        let rows: any[] = [];
+        try {
+            rows = this.db.prepare(`
+                SELECT name, file, start_line, end_line, fingerprint
+                FROM nodes
+                WHERE name IN (${placeholders}) AND fingerprint IS NOT NULL
+            `).all(...batchNames);
+        } catch { return []; }
+
+        // Deduplicate: keep first row per name
+        const nodeByName = new Map<string, any>();
+        for (const row of rows) {
+            if (!nodeByName.has(row.name)) nodeByName.set(row.name, row);
+        }
+
+        const conflicts: MemoryGraphConflict[] = [];
+        const fileCache = new Map<string, string | null>();
+
+        for (const [name, node] of nodeByName) {
+            if (!fileCache.has(node.file)) {
+                try { fileCache.set(node.file, fs.readFileSync(node.file, 'utf8')); }
+                catch { fileCache.set(node.file, null); }
+            }
+            const source = fileCache.get(node.file);
+            if (source == null) {
+                conflicts.push({ symbolName: name, memorySnippet: symbolToSnippet.get(name) ?? '', currentFile: node.file, currentLine: node.start_line, status: 'gone' });
+                continue;
+            }
+            const lines = source.split('\n');
+            const currentBody = lines.slice(Math.max(0, node.start_line - 1), Math.min(lines.length, node.end_line)).join('\n');
+            const storedFp: number[] = JSON.parse(node.fingerprint);
+            const currentFp = minhash(currentBody);
+            const sim = jaccardFromMinhash(storedFp, currentFp);
+            if (sim < 0.55) {
+                conflicts.push({ symbolName: name, memorySnippet: symbolToSnippet.get(name) ?? '', currentFile: node.file, currentLine: node.start_line, status: sim < 0.1 ? 'gone' : 'changed' });
+            }
+        }
+
+        return conflicts;
     }
 
     /**

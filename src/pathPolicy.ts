@@ -20,7 +20,7 @@ import * as vscode from 'vscode';
 
 /** Convert MSYS-style paths (/c/Users/...) to Windows paths (C:\Users\...) on Windows.
  *  MSYS paths are used by Git Bash and other Unix-like environments on Windows. */
-function normalizeMsysPath(p: string): string {
+export function normalizeMsysPath(p: string): string {
     if (process.platform !== 'win32') { return p; }
     // Match /c/, /d/, etc. at the start (MSYS drive notation)
     const match = p.match(/^\/([a-z])\//i);

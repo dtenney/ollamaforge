@@ -333,6 +333,7 @@ export class OllamaAgentProvider implements vscode.WebviewViewProvider {
     private _editorListener?: vscode.Disposable;
     private _selectionListener?: vscode.Disposable;
     private _workspaceListener?: vscode.Disposable;
+    private _visibilityListener?: vscode.Disposable;
     private _currentWorkspaceRoot?: string;
     /** Mutex to prevent concurrent workspace changes */
     private _workspaceChanging: boolean = false;
@@ -1007,7 +1008,11 @@ export class OllamaAgentProvider implements vscode.WebviewViewProvider {
                         // back, switchTab sends sessionLoaded which repaints from session.messages.
                         const isBackground = runTab.id !== this._activeTabId;
                         const pm = m as { type: string; text?: string; id?: string; cmd?: string; exitCode?: number; stream?: string };
-                        const STREAM_ONLY_TYPES = new Set(['token', 'streamStart', 'thinking', 'contextStats', 'commandStart', 'commandChunk']);
+                        // commandEnd and toolCall are suppressed along with commandStart/commandChunk
+                        // because without addCommandBlock having run (suppressed for background tabs),
+                        // finalizeCommandBlock can't find the cmd-${id} div and renders nothing useful.
+                        // sessionLoaded repaint on tab switch reconstructs everything from stored messages.
+                        const STREAM_ONLY_TYPES = new Set(['token', 'streamStart', 'thinking', 'contextStats', 'commandStart', 'commandChunk', 'commandEnd', 'toolCall']);
                         if (isBackground && STREAM_ONLY_TYPES.has(pm.type)) {
                             // Still track tokens for session buffer — just don't send to webview
                         } else if (isBackground) {
@@ -1130,6 +1135,28 @@ export class OllamaAgentProvider implements vscode.WebviewViewProvider {
                             });
                             this.storage.upsert(runTab.session);
                             logInfo(`[provider] pendingContinuation set: ${runTab.session.pendingContinuation.reason.slice(0, 80)}`);
+                        } else if (pm.type === 'fileChanged') {
+                            // Auto-open newly created tracking/plan files in the editor.
+                            // Only fires for new files (action === 'edited' on a file that
+                            // didn't exist before write_file ran), and only for files that
+                            // look like tracking/plan artifacts the user would want to see.
+                            const fc = m as { type: string; path: string; action?: string };
+                            const fcRel = (fc.path ?? '').replace(/\\/g, '/');
+                            const isTrackingFile =
+                                fcRel.startsWith('plans/') ||
+                                /(?:tracking|checklist|progress|status|todo|log|schedule|roadmap|timeline|budget|inventory|report)\b.*\.(md|txt|csv)$/i.test(fcRel);
+                            if (isTrackingFile && this._currentWorkspaceRoot) {
+                                const absPath = path.join(this._currentWorkspaceRoot, fc.path);
+                                // Small delay so write_file has flushed before VS Code reads the file
+                                setTimeout(async () => {
+                                    try {
+                                        const uri = vscode.Uri.file(absPath);
+                                        const doc = await vscode.workspace.openTextDocument(uri);
+                                        await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: true });
+                                        logInfo(`[provider] Auto-opened tracking file: ${fcRel}`);
+                                    } catch { /* non-fatal */ }
+                                }, 300);
+                            }
                         } else if (pm.type === 'error') {
                             const errText = (m as { type: string; text: string }).text;
                             runTab.session.messages.push({ role: 'error', content: errText, timestamp: Date.now() });
@@ -1933,7 +1960,8 @@ export class OllamaAgentProvider implements vscode.WebviewViewProvider {
             this.context.workspaceState.update('ollamaForge.wasActive', webviewView.visible);
         };
         updateWasActive(); // capture current state immediately on resolve
-        webviewView.onDidChangeVisibility(updateWasActive);
+        this._visibilityListener?.dispose();
+        this._visibilityListener = webviewView.onDidChangeVisibility(updateWasActive);
 
         try {
             webviewView.webview.html = await this.buildHtml();
@@ -2010,6 +2038,7 @@ export class OllamaAgentProvider implements vscode.WebviewViewProvider {
         this._editorListener?.dispose();
         this._selectionListener?.dispose();
         this._workspaceListener?.dispose();
+        this._visibilityListener?.dispose();
         this._saveListener?.dispose();
         this._messageListener?.dispose();
         for (const tab of this._tabs.values()) { tab.agent?.stop(); tab.agent?.dispose(); }

@@ -34,7 +34,7 @@ import { repairToolJson, fixRawNewlinesInJson, extractEditFileArgs, extractJsonS
 import { ShellEnvironment, FilePlan, detectShellEnvironment, buildShellExamples, buildTextModeShellExamples, stripSelectStringPrefixes, extractDocVerificationHints } from './agentShellEnv';
 import { buildSystemPrompt, buildSystemPromptAsync, buildSmallModelSystemPrompt, buildTextModeInstructions, buildSmallModelTextModeInstructions, buildToolBiasNote, snapshotContextFileMtimes, loadHierarchicalContext, buildProjectTypeGuidance, buildProjectTypeGuidanceAsync } from './agentPromptBuilder';
 import { stripXmlArtifacts as _stripXmlArtifacts, normalizeArgVal as _normalizeArgVal, filePathInMsg as _filePathInMsg, filterCompleteLine as _filterCompleteLine, isPlanningLine as _isPlanningLine, escHtml as _escHtml, looksLikePath as _looksLikePath, normalizePath as _normalizePath, requiredParams as _requiredParams, isAbsPath as _isAbsPath, isFilePath as _isFilePath, globToRegex as _globToRegex, globToRegexDeep as _globToRegexDeep, extractKeywords as _extractKeywords, generateBranchSlug as _generateBranchSlug, levenshtein, toolCallDigest, stableStringify} from './agentLoop';
-import { safePath as _safePath, resolvePathWithPolicy as _resolvePathWithPolicy, isOsProtectedPath as _isOsProtectedPath } from './pathPolicy';
+import { safePath as _safePath, resolvePathWithPolicy as _resolvePathWithPolicy, isOsProtectedPath as _isOsProtectedPath, normalizeMsysPath as _normalizeMsysPath } from './pathPolicy';
 import { writePlanFile as _writePlanFile, updatePlanFile as _updatePlanFile, closePlanFile as _closePlanFile } from './planFile';
 import { ReasoningTrace, buildLoopNudge } from './loopDetector';
 import { handleTruncation, resetContinuationState, updateContinuationState, ContinuationState } from './truncationContinuation';
@@ -1313,6 +1313,8 @@ export class Agent {
     private _originalTaskMessage: string = '';
     /** Whether a focused grep was already injected this turn (prevents double-injection within a turn) */
     private _focusedGrepInjectedThisTurn = false;
+    /** Set to true when run_command executes this turn — used by stall detector */
+    private _ranCommandThisTurn = false;
     /** File paths for which focused grep content was injected this run (prevents re-injection on loop-back) */
     private _filesAutoReadThisRun = new Set<string>();
     /** Whether the current model is a small model (â‰¤9B params) -- triggers read-then-act mode */
@@ -3447,8 +3449,19 @@ export class Agent {
         const isAuthorizedContinuation = isConfirmation && this._filesChangedThisRun.length === 0
             && this.history.filter(m => m.role === 'tool').length > 5;
         const _smallModelTurns = (isSweepTask || isAuthorizedContinuation || isMultiFileRestructure || isMultiFeatureRequest) ? 40 : 8;
-        const MAX_TURNS = configuredMax > 0 ? configuredMax
-            : (isSweepTask || isAuthorizedContinuation || isMultiFileRestructure || isMultiFeatureRequest) ? 80 : this._mergeMode ? 80 : (this._isSmallModel ? _smallModelTurns : (isPlanTask || isCreativeTask) ? 80 : 60);
+        // MAX_TURNS is a hard safety ceiling — it should never be the reason a legitimate job stops.
+        // The primary stop signals are: isLegitimateStop, idle-turn detector, novelty fingerprint,
+        // same-tool limit, and the stall-based budget below.
+        // Set the ceiling high (200) so long jobs run to completion; stall detection handles loops.
+        const MAX_TURNS = configuredMax > 0 ? configuredMax : (this._isSmallModel ? _smallModelTurns : 200);
+        // Stall budget: how many consecutive turns with zero meaningful progress before we pause.
+        // "Progress" = any file written/edited, any new unique path read, any command run.
+        // This replaces the old task-type heuristics (60 for normal, 80 for sweep) with a
+        // signal-based approach: the agent can run as long as it's making progress.
+        const STALL_BUDGET = 15; // pause after 15 turns of no new discoveries or file changes
+        let _stallTurns = 0;             // consecutive turns without progress
+        const _seenReadPaths = new Set<string>(); // paths already read this run (for novelty tracking)
+        let _prevFilesChangedCount = 0;  // track file-change progress
         this.modeSwitchRetries = 0;
         let loopExhausted = true;
         let legitimateStopFired = false;
@@ -3521,6 +3534,7 @@ IMPORTANT: This is background context only. If the user has given you a specific
             this._runTurnCount = turn + 1;
             post({ type: 'agentStatus', turn: turn + 1, maxTurns: MAX_TURNS, phase: 'thinking' });
             this._focusedGrepInjectedThisTurn = false; // Reset per-turn to prevent double-injection
+            this._ranCommandThisTurn = false;          // Reset per-turn (stall detector)
             this._recentSearchResultIds.clear();        // Reset per-turn search_hit tracking
             let _progressThisTurn = false;             // Set when any progress tool runs this turn
 
@@ -3993,8 +4007,8 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 // Short responses: check anywhere (preamble like "Exciting!" can precede the phrase).
                 // Long responses: only check at the start (a planning phrase mid-summary is fine).
                 const isPlanningNarration = resp.trim().length < 300
-                    ? /\b(?:let me |i(?:'ll| will) (?:check|look|explore|read|find|search|examine|review|start|begin|now)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked ))\b/i.test(resp)
-                    : /^(?:let me |i(?:'ll| will) (?:check|look|explore|read|find|search|examine|review|start|begin|now)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked ))/i.test(resp.trim());
+                    ? /\b(?:let me |i(?:'ll| will) (?:check|look|explore|read|find|search|examine|review|start|begin|now)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked )|status:|next step:|next:|plan:)\b/i.test(resp)
+                    : /^(?:let me |i(?:'ll| will) (?:check|look|explore|read|find|search|examine|review|start|begin|now)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked )|status:|next step:|next:|plan:)/i.test(resp.trim());
 
                 // Tools called this run — agent is mid-task.
                 const toolsCalledThisRun = this._toolCallsThisRun.length > 0;
@@ -4065,6 +4079,10 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 //   2. Response ends with a question (not a permission-seek) — model is waiting for input.
                 //   3. Completion language present — either after doing work, or in a pure Q&A answer.
                 const endsWithQuestion = /\?\s*$/.test(resp.trim()) && !endsWithPermissionQuestion;
+                // Mid-task intent: response ends with an announcement of upcoming work.
+                // e.g. "...before editing." / "...then apply the fix." / "Checking X next."
+                // These are status updates, not answers — do NOT stop after them.
+                const endsWithMidTaskIntent = /\b(?:before (?:editing|making|applying|changing|modifying|updating|proceeding|committing)|(?:then|next)[,.]?\s+(?:i(?:'ll| will)|let me)|(?:checking|reading|searching|looking)\s+\w[\w\s]*(?:now|next|first|\.)\s*$|(?:about to|going to|will now)\s+\w)/i.test(resp.trim().slice(-200));
                 // Scope-escape detection: when running a [TASK N/M] item, if the model starts
                 // narrating work on a different list/task, treat that as "current task done" — stop.
                 const isTaskNofM = /^\[TASK \d+\/\d+\]/.test(this._currentTaskMessage ?? '');
@@ -4097,17 +4115,25 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 // Instead of stopping silently, inject a correction so it snaps back.
                 const isAgentGreetingReset = /\b(ready to help(?: with)?|what would you like(?: me)? to(?: work on| do|help)|how can i (?:help|assist)(?: you)?(?:\s+(?:today|now))?[.?]?|what would you like(?: to do)? next[.?]?)\b/i.test(resp.trim())
                     && this._toolCallsThisRun.length > 2; // Only trigger if substantial work was done
+                // Guard: on the very first user message of a fresh session, the agent has done
+                // zero real work. If the user pasted context from another agent (a large dump
+                // containing completion language like "successfully applied"), do NOT stop just
+                // because the model echoed back a summary — it hasn't actually done anything yet.
+                // Also suppresses lookup-only stops when no files have been touched at all.
+                const isFirstMessageFreshSession = this.userTurnCount === 1 && this._totalEditsThisSession === 0;
                 const isLegitimateStop =
                     (isUserDismissal && turnHasText && resp.trim().length < 300)
                     // endsWithQuestion is legitimate UNLESS it's a greeting reset ("what would you
                     // like to work on?") — greeting resets must always trigger correction injection.
                     || (endsWithQuestion && !isPlanningNarration && !isAgentGreetingReset)
-                    || (hasCompletionLanguage && !isPlanningNarration)
+                    || (hasCompletionLanguage && !isPlanningNarration && !isFirstMessageFreshSession)
                     // Text-only turn with no tools this run — model gave a standalone answer.
                     || (turnHasText && !isPlanningNarration && !toolsCalledThisRun && !(this._taskPhase === 'research' || this._taskPhase === 'acting'))
                     // This turn used only lookup tools (memory/read) + produced a substantive answer.
                     // Allow stop even in 'acting' phase — this is a Q&A response, not mid-task work.
-                    || (thisTurnOnlyLookup && turnHasText && resp.trim().length > 80 && !isPlanningNarration)
+                    // But NOT if the response ends with mid-task intent ("before editing", etc.) — that's a status update.
+                    // Also suppressed on first message of fresh session — model may be summarising pasted context.
+                    || (thisTurnOnlyLookup && turnHasText && resp.trim().length > 80 && !isPlanningNarration && !endsWithMidTaskIntent && !isFirstMessageFreshSession)
                     // This turn only called memory_tier_write (success, rejected, or empty-error).
                     // These writes are housekeeping — don't loop back for another LLM turn.
                     // Note: turnHasText NOT required — model may emit tool calls with no text.
@@ -4117,7 +4143,9 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     // produced a text answer without tools. Classic Q&A: model looked up info then answered.
                     // Without this, the no-tool nudge fires on the final answer turn and forces the model
                     // to call yet another search tool, producing a loop of redundant searches + answers.
-                    || (thisRunOnlyLookup && !toolCalls.length && turnHasText && resp.trim().length > 60 && !isPlanningNarration)
+                    // Exception: if the user asked to work through a plan file, the agent reading the plan
+                    // then writing memory is NOT a finished Q&A run — it should proceed to execute steps.
+                    || (thisRunOnlyLookup && !toolCalls.length && turnHasText && resp.trim().length > 60 && !isPlanningNarration && !endsWithMidTaskIntent && !isFirstMessageFreshSession && !/\bplans?\//i.test(this._currentTaskMessage ?? ''))
                     // Model tried to expand scope to a different task list — stop the current task.
                     || isScopeEscape
                     // Model handed control back for review: "answer those and I'll start Phase 1",
@@ -7250,6 +7278,52 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                 this._idleTurns = 0;
                 this._idleNudgeFired = false;
             }
+
+            // ── Stall-budget detector ────────────────────────────────────────────────
+            // Track meaningful progress: new files written, or new unique paths read this turn.
+            // If the agent has made zero meaningful progress for STALL_BUDGET consecutive turns, pause.
+            // "Any tool call" does NOT count — repeated reads of known paths are not progress.
+            {
+                const currentFilesChanged = this._filesChangedThisRun.length;
+                // New writes: file count increased since last turn
+                const hasNewWrites = currentFilesChanged > _prevFilesChangedCount;
+                // New reads: paths read this turn that haven't been seen before this run
+                // Use _pathReadCountsThisRun: entries that only appear once were first seen this turn
+                let hasNewReads = false;
+                for (const [p, count] of this._pathReadCountsThisRun) {
+                    if (!_seenReadPaths.has(p)) {
+                        _seenReadPaths.add(p);
+                        hasNewReads = true;
+                    }
+                    void count;
+                }
+                // New commands: run_command was called this turn
+                const hasNewCmds = this._ranCommandThisTurn;
+                const madeProgress = hasNewWrites || hasNewReads || hasNewCmds;
+                _prevFilesChangedCount = currentFilesChanged;
+                if (madeProgress) {
+                    _stallTurns = 0;
+                } else if (_progressThisTurn) {
+                    // Tool calls happened but no new information — count as a stall
+                    _stallTurns++;
+                    if (_stallTurns >= STALL_BUDGET) {
+                        logWarn(`[agent] Stall budget exhausted (${_stallTurns} turns without new progress, ${turn + 1} total turns) -- pausing`);
+                        loopExhausted = false;
+                        const stallMsg = `**Agent paused** — ${_stallTurns} turns without discovering new paths or making file changes.\n\n` +
+                            (this._filesChangedThisRun.length > 0
+                                ? `**Files changed so far:** ${this._filesChangedThisRun.map(f => `\`${f}\``).join(', ')}`
+                                : 'No files were changed this run.') +
+                            `\n\nSay **"keep going"** to continue, or give more specific direction.`;
+                        post({ type: 'turnLimit', text: stallMsg, canAutoContinue: false, longSession: true });
+                        break;
+                    } else if (_stallTurns === Math.floor(STALL_BUDGET * 0.6)) {
+                        // Soft nudge at 60% of stall budget
+                        logWarn(`[agent] Stall nudge at ${_stallTurns}/${STALL_BUDGET} turns without new progress`);
+                        this.history.push({ role: 'user', content: `[SYSTEM: ${_stallTurns} consecutive turns without writing any files or reading new paths. If you have gathered enough information, make a change now. If you are stuck, explain what you need and stop.]` });
+                    }
+                }
+                // idle turns (no tool calls at all) are handled by the idle-turn detector above
+            }
         }
 
         // If we exhausted all turns without the model producing a final answer, tell the user
@@ -8551,6 +8625,10 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
         if (/\b(git|push|deploy|commit|deploy\.sh)\b/.test(_taskMsgLower)) {
             return false;
         }
+        // Skip if the user asked for design/plan only — don't push toward deployment
+        if (this._planFirstMode || /\b(just\s+design|design\s+only|design\s+(it|this|the|a|an)\b|only\s+design|design\s+first|don'?t\s+(deploy|implement|code|build|run|push|ship)|no\s+(deploy|implementation|coding|running))\b/i.test(_taskMsgLower)) {
+            return false;
+        }
 
         const { execSync } = await import('child_process');
 
@@ -9010,16 +9088,22 @@ If the code looks correct, respond with exactly: OK`;
             // First-time confirmation gate (item 1.7): MCP tools are
             // user-configured but auto-exposed, so confirm the first time
             // any given MCP tool is invoked in a session.
+            // Trust/YOLO: auto-approve (user has already elevated trust level).
+            // Normal: prompt once per tool per session.
             const mcpKey = `${parsed.server}.${parsed.tool}`;
             if (!this._mcpConfirmedTools.has(mcpKey)) {
-                const choice = await this.askUser(
-                    `Allow MCP tool "${mcpKey}" to run this session?`,
-                    ['Allow for this session', 'Deny'],
-                    false
-                );
-                if (choice !== 'Allow for this session') {
-                    logInfo(`[agent] MCP tool ${mcpKey} denied by user`);
-                    return `[TOOL DENIED] MCP tool "${mcpKey}" was not approved by the user. Do not retry it this session.`;
+                if (this.trustLevel === 'trust' || this.trustLevel === 'yolo') {
+                    logInfo(`[agent] ${this.trustLevel.toUpperCase()} auto-approved MCP tool: ${mcpKey}`);
+                } else {
+                    const choice = await this.askUser(
+                        `Allow MCP tool "${mcpKey}" to run this session?`,
+                        ['Allow for this session', 'Deny'],
+                        false
+                    );
+                    if (choice !== 'Allow for this session') {
+                        logInfo(`[agent] MCP tool ${mcpKey} denied by user`);
+                        return `[TOOL DENIED] MCP tool "${mcpKey}" was not approved by the user. Do not retry it this session.`;
+                    }
                 }
                 this._mcpConfirmedTools.add(mcpKey);
             }
@@ -9092,7 +9176,8 @@ If the code looks correct, respond with exactly: OK`;
                 // Validated-source-file guard: if this file was successfully compiled/exported this
                 // session, block further edits unless they're clearly user-requested changes.
                 // Catches self-doubt loops where the model keeps re-editing after a successful build.
-                if (!forceOverwrite) {
+                // Trust/yolo mode bypasses this — the user's trust level is itself approval.
+                if (!forceOverwrite && this.trustLevel === 'normal') {
                     const relNormV = rel.replace(/\\/g, '/');
                     const isValidated = this._validatedSourceFiles.has(relNormV)
                         || [...this._validatedSourceFiles].some(p => p.endsWith(relNormV) || relNormV.endsWith(p));
@@ -9102,7 +9187,7 @@ If the code looks correct, respond with exactly: OK`;
                         || this._writtenPathsThisSession.has(relNormV);
                     if (isValidated && !editedThisSession) {
                         logWarn(`[agent] Blocked edit to validated file "${relNormV}" -- already compiled/exported successfully`);
-                        return `[BLOCKED: "${rel}" was already successfully compiled/exported this session]\n\nDo NOT edit this file speculatively. It compiled correctly — the output file was generated without errors.\n\nIf the user has explicitly asked for a specific change, describe what you plan to change and ask for confirmation first. Otherwise, declare the task complete and show the user the result.`;
+                        return `[BLOCKED: "${rel}" was already successfully compiled/exported this session]\n\nThis file compiled/exported correctly this session, so it is protected from speculative edits.\n\nIf the user has explicitly asked for a change, you MUST do ALL of the following in this single response — do not stop partway:\n1. Show the exact diff (old → new) you would apply.\n2. Explain why the change is needed.\n3. Ask the user: "Should I apply this change? (reply yes/no)"\n\nComplete all three steps in one response without stopping, then wait for the user's answer.\n\nIf the user has NOT asked for a specific change, declare the task complete and show them the result instead.`;
                     }
                 }
 
@@ -11027,7 +11112,7 @@ if errors:
                         // Reject if the matched path is a flag value (preceded by a dash-option in the command)
                         const isFlagValue = absPathMatch ? /-\w+\s+["']?$/.test(cmd.slice(0, absPathMatch.index ?? 0)) : false;
                         if (absPathMatch && !isFlagValue) {
-                            const candidatePath = absPathMatch[1].replace(/\\/g, '/');
+                            const candidatePath = _normalizeMsysPath(absPathMatch[1]).replace(/\\/g, '/');
                             const candidateNorm = candidatePath.toLowerCase();
                             const rootNorm = (process.platform === 'win32'
                                 ? this.workspaceRoot.toLowerCase()
@@ -11244,6 +11329,7 @@ if errors:
 
             // â"€â"€ run_command â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
             case 'run_command': {
+                this._ranCommandThisTurn = true;
                 let cmd = String(args.command ?? '');
                 // Fallback: model sometimes emits {cmd: "..."} or the command as the sole string value
                 if (!cmd) {
@@ -12069,9 +12155,9 @@ if errors:
                     return `BLOCKED: content appears to contain a credential (API key, token, password, or private key). Memory must never store secrets. Remove the secret value and save only the non-sensitive fact (e.g. "AWS key present in .env" instead of the key itself).`;
                 }
 
-                // Rate-limit: max 3 memory writes per agent response
+                // Rate-limit: max saves per agent response
                 if (this.memoryWritesThisResponse >= Agent.MAX_MEMORY_WRITES_PER_RESPONSE) {
-                    return `Memory rate limit reached (${this.memoryWritesThisResponse} saves this turn). STOP saving — do not retry. Move on to the next task step.`;
+                    return `Memory cap reached (${this.memoryWritesThisResponse}/${Agent.MAX_MEMORY_WRITES_PER_RESPONSE} saves this turn). Skip further memory_tier_write calls and continue with the task. Remaining facts can be saved next turn.`;
                 }
 
                 // Tier 0 validation: must contain actual infrastructure data
@@ -13329,21 +13415,24 @@ ${sampleHtml}
             }, 8000);
 
             child.stdout?.on('data', (data: Buffer) => {
-                const text = data.toString();
+                // Slice buffer before toString() to prevent RangeError on massive output
+                const remaining = LIMIT - output.length;
+                if (remaining <= 0) return;
+                const safe = remaining < data.length ? data.slice(0, remaining) : data;
+                const text = safe.toString();
                 output += text;
                 lastChunkAt = Date.now();
-                if (output.length <= LIMIT) {
-                    post({ type: 'commandChunk', id: cmdId, text, stream: 'stdout' });
-                }
+                post({ type: 'commandChunk', id: cmdId, text, stream: 'stdout' });
             });
 
             child.stderr?.on('data', (data: Buffer) => {
-                const text = data.toString();
+                const remaining = LIMIT - output.length;
+                if (remaining <= 0) return;
+                const safe = remaining < data.length ? data.slice(0, remaining) : data;
+                const text = safe.toString();
                 output += text;
                 lastChunkAt = Date.now();
-                if (output.length <= LIMIT) {
-                    post({ type: 'commandChunk', id: cmdId, text, stream: 'stderr' });
-                }
+                post({ type: 'commandChunk', id: cmdId, text, stream: 'stderr' });
             });
 
             const finish = (code: number | null) => {
@@ -13541,19 +13630,21 @@ ${sampleHtml}
             const LIMIT = limit ?? 16_000; // Higher limit for read-only -- no risk
 
             child.stdout?.on('data', (data: Buffer) => {
-                const text = data.toString();
+                const remaining = LIMIT - output.length;
+                if (remaining <= 0) return;
+                const safe = remaining < data.length ? data.slice(0, remaining) : data;
+                const text = safe.toString();
                 output += text;
-                if (output.length <= LIMIT) {
-                    post({ type: 'commandChunk', id: cmdId, text, stream: 'stdout' });
-                }
+                post({ type: 'commandChunk', id: cmdId, text, stream: 'stdout' });
             });
 
             child.stderr?.on('data', (data: Buffer) => {
-                const text = data.toString();
+                const remaining = LIMIT - output.length;
+                if (remaining <= 0) return;
+                const safe = remaining < data.length ? data.slice(0, remaining) : data;
+                const text = safe.toString();
                 output += text;
-                if (output.length <= LIMIT) {
-                    post({ type: 'commandChunk', id: cmdId, text, stream: 'stderr' });
-                }
+                post({ type: 'commandChunk', id: cmdId, text, stream: 'stderr' });
             });
 
             const finish = (code: number | null) => {
@@ -14686,7 +14777,7 @@ ${sampleHtml}
 
     /** Track memory writes this response to enforce rate limit */
     private memoryWritesThisResponse = 0;
-    private static readonly MAX_MEMORY_WRITES_PER_RESPONSE = 3;
+    private static readonly MAX_MEMORY_WRITES_PER_RESPONSE = 15;
 
     /** Track consecutive empty-content memory_tier_write calls to break retry loops */
     private _emptyMemoryWriteCount = 0;
@@ -14870,7 +14961,7 @@ ${sampleHtml}
         // Cap at MAX_MEMORY_WRITES_PER_RESPONSE and filter through garbage patterns + semantic dedup
         const toSave = saves
             .filter(s => !GARBAGE_PATTERNS.some(p => p.test(s.content)))
-            .slice(0, Agent.MAX_MEMORY_WRITES_PER_RESPONSE);
+            .slice(0, Agent.MAX_MEMORY_WRITES_PER_RESPONSE - this.memoryWritesThisResponse);
         for (const entry of toSave) {
             try {
                 // Semantic dedup check before saving

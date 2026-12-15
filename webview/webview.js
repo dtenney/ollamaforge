@@ -1313,12 +1313,9 @@ function showResumeBanner(summary) {
         });
         div.appendChild(btn);
     }
-    const firstMsg = messagesEl.querySelector('.message');
-    if (firstMsg) {
-        messagesEl.insertBefore(div, firstMsg);
-    } else {
-        messagesEl.appendChild(div);
-    }
+    // Insert at the top of the messages container.
+    // insertAdjacentElement('afterbegin') always works regardless of child state.
+    messagesEl.insertAdjacentElement('afterbegin', div);
 }
 
 /**
@@ -2522,8 +2519,11 @@ function addAskCard(id, question, options, allowFreeText) {
         div.querySelector('.ask-actions').innerHTML = `<span class="confirm-resolved">→ ${escHtml(choice)}</span>`;
         const free = div.querySelector('.ask-free'); if (free) free.remove();
         vscode.postMessage({ command: 'resolveChoice', choice });
-        // Collapse the card once answered so it doesn't linger on screen.
-        setTimeout(() => { div.style.display = 'none'; }, 600);
+        // Shrink the card to a compact answered strip, then remove it from the DOM
+        // so it doesn't take up space in the chat history.
+        div.style.transition = 'opacity 0.3s ease';
+        div.style.opacity = '0';
+        setTimeout(() => { div.remove(); }, 350);
     }
     div.querySelectorAll('.ask-opt').forEach(btn => btn.addEventListener('click', () => resolve(btn.dataset.opt)));
     const free = div.querySelector('.ask-free');
@@ -2769,7 +2769,31 @@ function sendMessage() {
     const text = promptEl.value.trim();
     if (!text || streaming) { return; }
 
-    // Auto-deny any open confirmation cards so the new message proceeds unblocked.
+    // Check if a pending ask_user card exists — if so, the typed text is the answer.
+    const pendingAskCard = document.querySelector('.confirm-card.ask-card:not(.accepted):not(.rejected)');
+    if (pendingAskCard) {
+        // Resolve the ask_user with the typed text; the existing agent loop continues.
+        // Do NOT start a new agent run — the loop is still active waiting for this answer.
+        const choiceId = pendingAskCard.id?.replace(/^ask-/, '');
+        if (choiceId) {
+            vscode.postMessage({ command: 'resolveChoice', choice: text });
+        }
+        pendingAskCard.classList.add('accepted');
+        const actions = pendingAskCard.querySelector('.ask-actions') || pendingAskCard.querySelector('.confirm-actions');
+        if (actions) { actions.innerHTML = `<span class="confirm-resolved">→ ${text.slice(0, 80)}</span>`; }
+        pendingAskCard.style.transition = 'opacity 0.3s ease';
+        pendingAskCard.style.opacity = '0';
+        setTimeout(() => { pendingAskCard.remove(); }, 350);
+        // Show the user's answer as a chat bubble and clear input — but don't send a new message.
+        pushInputHistory(text);
+        addUserMessage(text);
+        promptEl.value = '';
+        autoResize();
+        hideMentionDropdown();
+        return;
+    }
+
+    // Auto-deny any other open confirmation (tool allow/deny) cards.
     document.querySelectorAll('.confirm-card:not(.accepted):not(.rejected)').forEach(card => {
         const confirmId = card.id?.replace(/^confirm-/, '');
         if (confirmId) {

@@ -23,9 +23,6 @@ const extName   = 'ollamaforge';
 const extDir    = path.join(os.homedir(), '.vscode', 'extensions', `${publisher}.${extName}-${pkg.version}`);
 
 function copyDir(src, dest) {
-    if (fs.existsSync(dest)) {
-        fs.rmSync(dest, { recursive: true, force: true });
-    }
     fs.mkdirSync(dest, { recursive: true });
     for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
         const srcPath  = path.join(src,  entry.name);
@@ -33,7 +30,16 @@ function copyDir(src, dest) {
         if (entry.isDirectory()) {
             copyDir(srcPath, destPath);
         } else {
-            fs.copyFileSync(srcPath, destPath);
+            try {
+                fs.copyFileSync(srcPath, destPath);
+            } catch (err) {
+                // Native .node files may be locked by VS Code — skip with a warning
+                if (err.code === 'EPERM' || err.code === 'EBUSY') {
+                    console.warn(`  ⚠ Skipped locked file: ${path.relative(dest, destPath)} (reload VS Code to pick up changes)`);
+                } else {
+                    throw err;
+                }
+            }
         }
     }
 }

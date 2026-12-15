@@ -1299,6 +1299,12 @@ export class TieredMemoryManager {
      * whether to delete-and-rewrite a stale fact vs skip a genuine duplicate).
      */
     async findSemanticDuplicate(content: string, threshold: number = 0.85): Promise<{ id: string; content: string; tier: number } | null> {
+        // Local fallback: word-overlap dedup when Qdrant is offline.
+        // Uses a lower threshold (0.75) since lexical overlap is less precise than embeddings.
+        const localDupeThreshold = 0.75;
+        const localResult = this._findLocalDuplicate(content, localDupeThreshold);
+        if (localResult) { return localResult; }
+
         if (!this.qdrantClient || !this.embeddingService) {
             return null;
         }
@@ -1315,6 +1321,31 @@ export class TieredMemoryManager {
             logWarn(`[memory] Semantic dedup check failed (skipping): ${toErrorMessage(error)}`);
             return null;
         }
+    }
+
+    /** Local word-overlap duplicate check across tiers 0-3. Returns matching entry or null. */
+    private _findLocalDuplicate(content: string, threshold: number): { id: string; content: string; tier: number } | null {
+        const words = content.toLowerCase().split(/\s+/).filter(w => w.length > 3);
+        if (words.length < 4) { return null; } // too short to deduplicate reliably
+        const wordSet = new Set(words);
+        const core = this.getCoreReadonly();
+        const tierKeys: Array<keyof MemoryCore> = ['tier_0_critical', 'tier_1_essential', 'tier_2_operational', 'tier_3_collaboration'];
+        for (const key of tierKeys) {
+            const entries = core[key] as MemoryEntry[];
+            for (const e of entries) {
+                if (e.invalidated) { continue; }
+                const eWords = e.content.toLowerCase().split(/\s+/).filter(w => w.length > 3);
+                if (eWords.length < 4) { continue; }
+                // Jaccard: intersection / union
+                const intersection = eWords.filter(w => wordSet.has(w)).length;
+                const union = new Set([...words, ...eWords]).size;
+                const jaccard = intersection / union;
+                if (jaccard >= threshold) {
+                    return { id: e.id, content: e.content, tier: e.tier };
+                }
+            }
+        }
+        return null;
     }
 
     /**
