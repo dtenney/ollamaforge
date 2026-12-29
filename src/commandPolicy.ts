@@ -52,8 +52,6 @@ const BUILTIN_DENY: RegExp[] = [
     /\binit\s+0\b/,                                     // init 0
     // curl/wget piped to a shell — remote code execution with no review
     /(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z|k|fish|python3?|sh|bash|node|perl|ruby)\b/i,
-    // force-push to main/master — rewrites the primary branch history
-    /\bgit\s+push\b(?=[^;&|]*\s(?:--force|-f\b|--force-with-lease(?:-if-includes)?\b))[^;&|]*\s(?:main|master)\b/i,
 ];
 
 /**
