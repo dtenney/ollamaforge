@@ -28,13 +28,14 @@ if (!fs.existsSync(mockPath)) {
 require(mockPath);
 
 // ── Load agent from compiled bundle ──────────────────────────────────────────
-const distMain = path.join(__dirname, '..', 'dist', 'main.js');
+const distMain = path.join(__dirname, '..', 'dist', 'agent.js');
 if (!fs.existsSync(distMain)) {
     console.error(`[evals] ERROR: ${distMain} not found — run "npm run compile" first`);
     process.exit(1);
 }
 const { Agent } = require(distMain);
 
+(async () => {
 // ── CLI args ──────────────────────────────────────────────────────────────────
 const args = process.argv.slice(2);
 function getArg(flag) {
@@ -44,6 +45,19 @@ function getArg(flag) {
 const filterTag  = getArg('--tag');
 const filterName = getArg('--name');
 const cliModel   = getArg('--model');
+const cliServer  = getArg('--server');
+
+// ── Point the vscode mock's config at a remote Ollama server ────────────────
+if (cliServer) {
+    const vscodeMock = require('vscode');
+    vscodeMock.workspace.getConfiguration = () => ({
+        get: (key, defaultValue) =>
+            key === 'serverUrl' ? cliServer : defaultValue,
+        update: () => Promise.resolve(),
+        has: () => false,
+        inspect: () => undefined,
+    });
+}
 
 // ── Load fixtures ─────────────────────────────────────────────────────────────
 const fixturesDir = path.join(__dirname, '..', 'evals', 'fixtures');
@@ -77,7 +91,20 @@ function copyDir(src, dest) {
 
 /** Recursively remove a directory. */
 function rmDir(p) {
-    if (fs.existsSync(p)) { fs.rmSync(p, { recursive: true, force: true }); }
+    if (!fs.existsSync(p)) { return; }
+    for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+            fs.rmSync(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+            return;
+        } catch (err) {
+            if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'ENOTEMPTY') {
+                const until = Date.now() + 500;
+                while (Date.now() < until) { /* busy-wait for handles to close */ }
+                continue;
+            }
+            return; // give up silently — leftover temp dir is harmless
+        }
+    }
 }
 
 // ── Determine default model ───────────────────────────────────────────────────
@@ -291,6 +318,7 @@ fs.writeFileSync(outFile, JSON.stringify({
 console.log(`[evals] Results written → ${outFile}\n`);
 
 process.exit(failed > 0 ? 1 : 0);
+})();
 
 // ── Print one result row ──────────────────────────────────────────────────────
 function printResult(r) {

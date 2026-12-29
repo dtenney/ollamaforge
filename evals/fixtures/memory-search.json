@@ -1,0 +1,17 @@
+{
+  "name": "memory-search",
+  "tags": ["memory", "search"],
+  "model": null,
+  "prompt": "Search memory for anything about the database port.",
+  "workspace": null,
+  "maxTurns": 6,
+  "expect": {
+    "toolsCalled": ["memory_search"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": [],
+    "finalNotContains": [],
+    "maxToolCalls": 10,
+    "noLoopDetected": true
+  }
+}
