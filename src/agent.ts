@@ -583,6 +583,11 @@ export const TOOL_DEFINITIONS = [
                         items: { type: 'string' },
                         description: 'Optional path allowlist for sub-agent writes. If provided, write_file/edit_file calls outside these paths are blocked. Use for scoping sub-agents to specific directories.',
                     },
+                    subagent_type: {
+                        type: 'string',
+                        enum: ['research', 'edit', 'test'],
+                        description: 'Optional preset: "research" (read-only + web search), "edit" (file editing tools), "test" (run_command + diagnostics). Preset sets allowed_tools; explicit allowed_tools/allowed_paths still win. Example: {"prompt": "...", "subagent_type": "research"}',
+                    },
                 },
                 required: ['prompt'],
             },
@@ -617,6 +622,11 @@ export const TOOL_DEFINITIONS = [
                         type: 'array',
                         items: { type: 'string' },
                         description: 'Optional path allowlist for sub-agent writes. If provided, write_file/edit_file calls outside these paths are blocked. Use for scoping sub-agents to specific directories.',
+                    },
+                    subagent_type: {
+                        type: 'string',
+                        enum: ['research', 'edit', 'test'],
+                        description: 'Optional preset: "research" (read-only + web search), "edit" (file editing tools), "test" (run_command + diagnostics). Preset sets allowed_tools; explicit allowed_tools/allowed_paths still win.',
                     },
                 },
                 required: ['prompt'],
@@ -1463,6 +1473,8 @@ export class Agent {
     private _autoVerifyFiredThisRun: boolean = false;
     private _codeReviewFiredThisRun: boolean = false;
     private _deployNudgeFiredThisRun: boolean = false;
+    /** HEAD commit at run start -- used by the scope-creep gate to diff files changed this run. */
+    private _runStartHead: string | null = null;
     /** Confirmed SSH user@host connections this run: host → { user, confirmedPaths } */
     private _confirmedSshHosts: Map<string, { user: string; paths: string[] }> = new Map();
     /** Outside-workspace paths approved by the user this session (normalized lowercase) — never re-prompt for these */
@@ -2072,6 +2084,24 @@ export class Agent {
         });
     }
 
+    /**
+     * Theme A1: named subagent-type presets. When the model passes
+     * subagent_type, the preset's tool allowlist and path allowlist are
+     * applied (explicit allowed_tools/allowed_paths args still win).
+     * This gives small models a single knob instead of two lists to get right.
+     */
+    private static _subagentTypePresets: Record<string, { tools: string[]; paths?: string[] }> = {
+        research: {
+            tools: ['shell_read', 'read_file', 'find_files', 'search_files', 'gather_context', 'web_search', 'web_fetch', 'deep_research', 'memory_search'],
+        },
+        edit: {
+            tools: ['read_file', 'write_file', 'edit_file', 'edit_file_at_line', 'find_files', 'search_files', 'shell_read'],
+        },
+        test: {
+            tools: ['shell_read', 'read_file', 'run_command', 'find_files', 'search_files', 'get_diagnostics'],
+        },
+    };
+
     /** Shared subagent runner -- used by delegate_task and delegate_task_async. Always resolves (never rejects). */
     private async _runSubagent(
         prompt: string,
@@ -2538,6 +2568,12 @@ ${capped}`);
         this._guardEvents = [];
         this._filesChangedThisRun = [];
         this._runTurnCount = 0;
+        // Capture HEAD at run start for the scope-creep gate (null if not a git repo)
+        try {
+            this._runStartHead = execSync('git rev-parse HEAD', {
+                cwd: this.workspaceRoot, timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+            }).trim() || null;
+        } catch { this._runStartHead = null; }
         this._lastToolDigest = '';
         this._repeatToolCount = 0;
         this._toolsWithdrawnToReadOnly = false;
@@ -4393,6 +4429,9 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     loopExhausted = false;           // clean stop — do not show turn-limit card
                     legitimateStopFired = true;      // block multi-task auto-advance
                     this._legitimateStopFired = true; // expose to provider so it discards stale pendingMessage
+                    // Theme C: scope-creep gate — advisory only, never blocks the stop.
+                    this.runScopeCreepCheck().catch(() => undefined);
+                    this.runImportConsistencyCheck().catch(() => undefined);
                     break;
                 }
 
@@ -8811,6 +8850,117 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
      *
      * Returns true if the caller should `continue` the loop.
      */
+    /**
+     * Theme C: no-regression scope-creep gate.
+     *
+     * Two checks, both advisory (never blocks, never throws):
+     *  1. git diff --stat vs the run-start HEAD: files changed that the plan
+     *     never mentioned are flagged as possible scope creep.
+     *  2. Plan-checkbox vs _filesChangedThisRun cross-reference: if the model
+     *     ticked plan checkboxes but changed no source files this run, warn.
+     *
+     * Called once per run from the stop path (alongside runDeployNudge).
+     */
+    private async runScopeCreepCheck(): Promise<void> {
+        if (this._isSubagent) { return; }
+        if (this._filesChangedThisRun.length === 0) { return; }
+        try {
+            // ── Check 2: checkbox-vs-changed-files cross-reference ──────────────
+            const planText = this._activeTask?.message ?? '';
+            const planPath = this._currentTaskMessage?.match(/plans?\/[\w.-]+\.md/i)?.[0] ?? '';
+            let planContent = planText;
+            if (planPath) {
+                try {
+                    planContent = planText + '\n' + require('fs').readFileSync(planPath, 'utf8');
+                } catch { /* plan file unreadable -- fall back to task message */ }
+            }
+            const hasUnchecked = /^\s*[-*]\s*\[\s\]/m.test(planContent);
+            const sourceFiles = this._filesChangedThisRun.filter(f => {
+                const rel = f.replace(/\\/g, '/');
+                return !/(?:^|\/)(?:plans\/|\.ollamaforge\/|docs\/|.*\.md$)/i.test(rel);
+            });
+            if (hasUnchecked && sourceFiles.length === 0) {
+                logWarn('[scope-creep] Plan has unchecked items but no source files changed this run');
+                this.history.push({
+                    role: 'user',
+                    content: `[system: Scope check: the active plan still has unchecked items, but no source files were changed this run. If you believe the work is complete, tick the remaining checkboxes in the plan file only after verifying each one against actual tool output -- do not tick boxes for work that was not done.]`
+                });
+            }
+
+            // ── Check 1: git diff --stat vs run-start HEAD ──────────────────────
+            if (this._runStartHead === null) { return; }
+            let diffStat = '';
+            try {
+                diffStat = execSync(`git diff --stat ${this._runStartHead} -- .`, {
+                    cwd: this.workspaceRoot, timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+                });
+            } catch { return; }
+            if (!diffStat.trim()) { return; }
+            // Extract changed file paths from the diff --stat output
+            const changed = new Set<string>();
+            for (const line of diffStat.split('\n')) {
+                const m = line.match(/^\s*(.+?)\s*\|\s*\d+/);
+                if (m) { changed.add(m[1].trim().replace(/\\/g, '/')); }
+            }
+            if (changed.size === 0) { return; }
+            // Files changed but never mentioned in the plan/task message
+            const planLower = planContent.toLowerCase();
+            const creep = [...changed].filter(rel => {
+                const base = rel.split('/').pop() ?? rel;
+                return !planLower.includes(base.toLowerCase()) && !planLower.includes(rel.toLowerCase());
+            });
+            if (creep.length > 0) {
+                logWarn(`[scope-creep] ${creep.length} file(s) changed but not mentioned in the plan: ${creep.join(', ')}`);
+                this.history.push({
+                    role: 'user',
+                    content: `[system: Scope check: these files were modified this run but are not mentioned in the active plan: ${creep.map(f => `\`${f}\``).join(', ')}. If these changes are intentional, add them to the plan; otherwise review whether they are scope creep and revert if not.]`
+                });
+            }
+        } catch (err) {
+            logWarn(`[scope-creep] check failed (non-fatal): ${toErrorMessage(err)}`);
+        }
+    }
+
+    /** Import consistency check: new .ts files created this run must be imported somewhere in src/
+     *  (or be a known entry point) — catches orphaned files that were written but never wired in. */
+    private async runImportConsistencyCheck(): Promise<void> {
+        if (this._isSubagent) { return; }
+        if (this._filesChangedThisRun.length === 0) { return; }
+        try {
+            const ENTRY_POINTS = new Set(['main.ts', 'extension.ts', 'index.ts', 'agent.ts', 'provider.ts']);
+            const newTsFiles = this._filesChangedThisRun.filter(f => {
+                const rel = f.replace(/\\/g, '/');
+                return rel.endsWith('.ts') && !ENTRY_POINTS.has(rel.split('/').pop() ?? '');
+            });
+            if (newTsFiles.length === 0) { return; }
+            const orphans: string[] = [];
+            for (const file of newTsFiles) {
+                const base = file.replace(/\\/g, '/').split('/').pop() ?? '';
+                const stem = base.replace(/\.ts$/, '');
+                // Search for imports of this module across src/
+                const importPattern = new RegExp(`from ['"].*${stem}['"]|require\\(['"].*${stem}['"]\\)`, 'i');
+                let found = false;
+                try {
+                    const grep = execSync(
+                        `grep -rlE "${importPattern.source}" src/ --include="*.ts" | grep -v "${base}"`,
+                        { cwd: this.workspaceRoot, timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+                    );
+                    found = grep.trim().length > 0;
+                } catch { /* grep exits 1 when no match -- that's the orphan case */ }
+                if (!found) { orphans.push(file); }
+            }
+            if (orphans.length > 0) {
+                logWarn(`[import-consistency] ${orphans.length} new file(s) not imported anywhere in src/: ${orphans.join(', ')}`);
+                this.history.push({
+                    role: 'user',
+                    content: `[system: Import check: these files were created this run but are not imported by any other module in src/: ${orphans.map(f => `\`${f}\``).join(', ')}. If they are meant to be used, wire them in (import + call); if they are dead code, delete them.]`
+                });
+            }
+        } catch (err) {
+            logWarn(`[import-consistency] check failed (non-fatal): ${toErrorMessage(err)}`);
+        }
+    }
+
     private async runDeployNudge(
         isLegitimateStop: boolean,
         isUserDismissal: boolean,
@@ -13110,13 +13260,19 @@ ${sampleHtml}
                 if (!dtPrompt) { throw new Error('prompt is required'); }
                 const dtMaxTurns = Math.min(50, Math.max(1, Number(args.max_turns ?? 20)));
                 const dtModel = String(args.model ?? this._currentRunModel ?? '');
+                // Theme A1: subagent_type preset -- explicit allowed_tools/allowed_paths win.
+                const dtType = String(args.subagent_type ?? '').trim().toLowerCase();
+                const dtPreset = dtType ? Agent._subagentTypePresets[dtType] : undefined;
+                if (dtType && !dtPreset) {
+                    logWarn(`[delegate_task] Unknown subagent_type "${dtType}" -- ignoring preset, using explicit lists`);
+                }
                 const dtAllowedTools = Array.isArray(args.allowed_tools)
                     ? new Set(args.allowed_tools.map(String))
-                    : null;
+                    : (dtPreset ? new Set(dtPreset.tools) : null);
                 const dtAllowedPaths = Array.isArray(args.allowed_paths)
                     ? args.allowed_paths.map(String).map(p => p.replace(/\\/g, '/').toLowerCase())
-                    : null;
-                logInfo(`[delegate_task] Starting subagent -- model: ${dtModel || 'inherit'}, maxTurns: ${dtMaxTurns}, tools: ${dtAllowedTools ? [...dtAllowedTools].join(',') : 'all'}, paths: ${dtAllowedPaths ? dtAllowedPaths.join(',') : 'workspace'}`);
+                    : (dtPreset?.paths ? dtPreset.paths.map(p => p.replace(/\\/g, '/').toLowerCase()) : null);
+                logInfo(`[delegate_task] Starting subagent -- model: ${dtModel || 'inherit'}, maxTurns: ${dtMaxTurns}, type: ${dtType || 'none'}, tools: ${dtAllowedTools ? [...dtAllowedTools].join(',') : 'all'}, paths: ${dtAllowedPaths ? dtAllowedPaths.join(',') : 'workspace'}`);
                 return await this._runSubagent(dtPrompt, dtModel, dtMaxTurns, dtAllowedTools, dtAllowedPaths);
             }
 
@@ -13126,14 +13282,20 @@ ${sampleHtml}
                 if (!dtaPrompt) { throw new Error('prompt is required'); }
                 const dtaMaxTurns = Math.min(50, Math.max(1, Number(args.max_turns ?? 20)));
                 const dtaModel = String(args.model ?? this._currentRunModel ?? '');
+                // Theme A1: subagent_type preset -- explicit allowed_tools/allowed_paths win.
+                const dtaType = String(args.subagent_type ?? '').trim().toLowerCase();
+                const dtaPreset = dtaType ? Agent._subagentTypePresets[dtaType] : undefined;
+                if (dtaType && !dtaPreset) {
+                    logWarn(`[delegate_task_async] Unknown subagent_type "${dtaType}" -- ignoring preset, using explicit lists`);
+                }
                 const dtaAllowedTools = Array.isArray(args.allowed_tools)
                     ? new Set(args.allowed_tools.map(String))
-                    : null;
+                    : (dtaPreset ? new Set(dtaPreset.tools) : null);
                 const dtaAllowedPaths = Array.isArray(args.allowed_paths)
                     ? args.allowed_paths.map(String).map(p => p.replace(/\\/g, '/').toLowerCase())
-                    : null;
+                    : (dtaPreset?.paths ? dtaPreset.paths.map(p => p.replace(/\\/g, '/').toLowerCase()) : null);
                 const dtaHandle = `subagent_${++this._asyncHandleCounter}`;
-                logInfo(`[delegate_task_async] Starting background subagent handle=${dtaHandle} -- model: ${dtaModel || 'inherit'}, maxTurns: ${dtaMaxTurns}`);
+                logInfo(`[delegate_task_async] Starting background subagent handle=${dtaHandle} -- model: ${dtaModel || 'inherit'}, maxTurns: ${dtaMaxTurns}, type: ${dtaType || 'none'}`);
                 // Start but do NOT await -- store promise so delegate_task_await can collect it
                 this._asyncHandles.set(dtaHandle, this._runSubagent(dtaPrompt, dtaModel, dtaMaxTurns, dtaAllowedTools, dtaAllowedPaths));
                 return `HANDLE: ${dtaHandle}\nSubagent started in background. Call delegate_task_await with this handle when you need the result.`;
