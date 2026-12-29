@@ -1126,6 +1126,12 @@ export class Agent {
     private _lastWrittenFilePath = '';
     /** All paths written this session -- persists across runs to catch cross-turn rewrite spirals */
     private _writtenPathsThisSession = new Set<string>();
+    /** Theme I: edit oscillation tracking -- path -> recent edit targets (A→B→A detection). */
+    private _editOscillationHistory: string[] = [];
+    /** Theme I: intervention ladder level for oscillation (0=log, 1=nudge, 2=hard-block, 3=user stop). */
+    private _oscillationInterventionLevel = 0;
+    /** Theme I: true when loop-detector level 2 withdrew mutating tools this run. */
+    private _toolsWithdrawnToReadOnly = false;
     /** Theme A step 4: rolling window of recent tool-call digests for repeat detection. */
     private _recentCallDigests: string[] = [];
     /** Track repeated identical tool calls to prevent infinite loops */
@@ -2477,6 +2483,8 @@ export class Agent {
         this._runTurnCount = 0;
         this._lastToolDigest = '';
         this._repeatToolCount = 0;
+        this._toolsWithdrawnToReadOnly = false;
+        this._oscillationInterventionLevel = 0;
         this._runOutcome = 'done';
         this._idleTurns = 0;
         this._idleNudgeFired = false;
@@ -4014,12 +4022,18 @@ IMPORTANT: This is background context only. If the user has given you a specific
                                 post({ type: 'streamEnd' });
                                 break;
                             }
+                            // Level 2: enforce tool withdrawal — restrict to read-only tools for the
+                            // rest of this run. Previously this was only a text nudge the model could
+                            // ignore; now the dispatch path actually blocks mutating tools.
+                            if (loopResult.level === 2) {
+                                this._toolsWithdrawnToReadOnly = true;
+                            }
                             // Levels 0-2: inject nudge into history and continue
+                            this.history.push({ role: 'user', content: nudge });
                             this.history.push({ role: 'user', content: nudge });
                         }
                     }
                 }
-
                 if (this.checkNoveltyFingerprint(toolCalls, displayContent, turn, isTextMode, post, _noveltyStallThreshold)) {
                     continue;
                 }
@@ -6381,6 +6395,43 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                             // The hint is already injected — the LLM will see it on the next turn.
                             breakAfterBatch = true;
                             break;
+                        }
+                    }
+
+                    // Theme I: edit oscillation detection (A→B→A pattern).
+                    // Track successful edit targets per path; if the model reverts to a
+                    // previously-edited target, escalate the intervention ladder.
+                    if (name === 'edit_file' && !/old_string not found|matches \d+ locations|EDIT REJECTED/i.test(toolResult)) {
+                        const oscPath = String(args.path ?? '').replace(/\\/g, '/');
+                        if (oscPath) {
+                            const target = String(args.new_string ?? '').slice(0, 200);
+                            this._editOscillationHistory.push(`${oscPath}::${target}`);
+                            if (this._editOscillationHistory.length > 12) {
+                                this._editOscillationHistory = this._editOscillationHistory.slice(-12);
+                            }
+                            // A→B→A: the current target already appeared earlier in the history
+                            const idx = this._editOscillationHistory.lastIndexOf(`${oscPath}::${target}`, this._editOscillationHistory.length - 2);
+                            if (idx !== -1) {
+                                this._oscillationInterventionLevel++;
+                                logWarn(`[Theme I] Edit oscillation detected on ${oscPath} (level ${this._oscillationInterventionLevel})`);
+                                if (this._oscillationInterventionLevel === 1) {
+                                    // Level 1: log + nudge
+                                    this.history.push({ role: 'user', content: `⚠️ Edit oscillation detected: you are reverting an edit on ${oscPath} that you already made and then changed. Stop flipping between states — decide the FINAL content once and apply it.` });
+                                } else if (this._oscillationInterventionLevel === 2) {
+                                    // Level 2: hard-block further edit_file on this path
+                                    this._editFileHardBlocked.add(oscPath);
+                                    this.history.push({ role: 'user', content: `🔒 edit_file is now HARD-BLOCKED for ${oscPath} due to repeated oscillation. Use write_file with the complete final content, or read the file and stop.` });
+                                    breakAfterBatch = true;
+                                    break;
+                                } else {
+                                    // Level 3+: honest stop
+                                    post({ type: 'token', text: `
+
+🛑 Edit oscillation on ${oscPath} has escalated past the intervention ladder. Stopping this turn — please review the file state manually.` });
+                                    post({ type: 'streamEnd' });
+                                    break;
+                                }
+                            }
                         }
                     }
 
@@ -9297,6 +9348,16 @@ If the code looks correct, respond with exactly: OK`;
             }
             logInfo(`[agent] Executing MCP tool: ${parsed.server}.${parsed.tool}`);
             return await callMCPTool(parsed.server, parsed.tool, args);
+        }
+
+        // Theme I: enforce loop-detector tool withdrawal — when level 2 fired,
+        // mutating tools are blocked for the rest of this run.
+        if (this._toolsWithdrawnToReadOnly) {
+            const WITHDRAWN_BLOCKED = new Set(['edit_file', 'edit_file_at_line', 'write_file', 'run_command', 'refactor_multi_file', 'propose_edit', 'apply_staged_edits', 'generate_image', 'schedule_task']);
+            if (WITHDRAWN_BLOCKED.has(name)) {
+                logWarn(`[Theme I] Tool withdrawal active — blocked mutating tool "${name}"`);
+                return `[TOOL WITHDRAWN] "${name}" is blocked because the loop detector restricted this run to read-only tools. Summarize what you have done and what remains, then stop.`;
+            }
         }
 
         switch (name) {
