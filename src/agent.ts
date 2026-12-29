@@ -79,7 +79,7 @@ export const TOOL_DEFINITIONS = [
         type: 'function',
         function: {
             name: 'edit_file',
-            description: 'Replace old_string with new_string in a file. old_string must match exactly (including whitespace). Use force_overwrite=true with old_string="" for full rewrites. Returns the edited snippet on success. Requires user confirmation.',
+            description: 'Replace old_string with new_string in a file. old_string must match exactly (including whitespace). Use force_overwrite=true with old_string="" for full rewrites. Returns the edited snippet on success. Requires user confirmation. Example call: {"name": "edit_file", "arguments": {"path": "src/foo.ts", "old_string": "const x = 1", "new_string": "const x = 2"}}',
             parameters: {
                 type: 'object',
                 properties: {
@@ -96,7 +96,7 @@ export const TOOL_DEFINITIONS = [
         type: 'function',
         function: {
             name: 'write_file',
-            description: 'Write complete file content to disk. Use for new files, broken files where old_string matching fails, or full rewrites of small files (<150 lines). Requires user confirmation.',
+            description: 'Write complete file content to disk. Use for new files, broken files where old_string matching fails, or full rewrites of small files (<150 lines). Requires user confirmation. Example call: {"name": "write_file", "arguments": {"path": "src/new.ts", "content": "export const x = 1"}}',
             parameters: {
                 type: 'object',
                 properties: {
@@ -578,6 +578,11 @@ export const TOOL_DEFINITIONS = [
                         type: 'string',
                         description: 'Model to use for the subagent. Omit to inherit the parent model.',
                     },
+                    allowed_paths: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Optional path allowlist for sub-agent writes. If provided, write_file/edit_file calls outside these paths are blocked. Use for scoping sub-agents to specific directories.',
+                    },
                 },
                 required: ['prompt'],
             },
@@ -607,6 +612,11 @@ export const TOOL_DEFINITIONS = [
                     model: {
                         type: 'string',
                         description: 'Model to use for the subagent. Omit to inherit the parent model.',
+                    },
+                    allowed_paths: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Optional path allowlist for sub-agent writes. If provided, write_file/edit_file calls outside these paths are blocked. Use for scoping sub-agents to specific directories.',
                     },
                 },
                 required: ['prompt'],
@@ -997,6 +1007,15 @@ export function translatePowerShellToBash(cmd: string): string | null {
 export class Agent {
     // â"€â"€ Middleware registry â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
     private static _middlewares: ToolMiddleware[] = [];
+
+    /**
+     * Step 18: Per-path write serialization for sub-agents.
+     * Concurrent delegate_task_async sub-agents editing the same file can
+     * clobber each other (read-modify-write race). A static map of resolved
+     * paths -> chained promises ensures only one write per path is in flight
+     * across ALL agent instances in the process.
+     */
+    private static _writeLocks: Map<string, Promise<unknown>> = new Map();
     /** Monotonic counter for parallel batch tool IDs — guarantees uniqueness within a process. */
     private static _parallelBatchCounter = 0;
 
@@ -1332,6 +1351,8 @@ export class Agent {
     private _allowedTools: Set<string> | null = null;
     /** True when this Agent instance is running as a delegate_task subagent. */
     public _isSubagent: boolean = false;
+    /** Per-instance path allowlist for sub-agent writes -- null means workspace-wide. Set by delegate_task. */
+    private _pathAllowlist: string[] | null = null;
     /** The original user task message for the current conversation turn -- preserved across context compaction */
     private _currentTaskMessage: string = '';
     /** The first user task message this session -- never overwritten, used for compaction summaries */
@@ -1388,6 +1409,10 @@ export class Agent {
     private _guardEvents: GuardEvent[] = [];
     /** Relative paths of files successfully written during the current run -- reset at run start */
     private _filesChangedThisRun: string[] = [];
+    /** Parent read cache: relPath -> content, populated by read_file/shell_read.
+     *  Injected into delegate_task sub-agent prompts so they don't re-read files
+     *  the parent already read (Step 19, plans/tool-reliability-themes.md). */
+    private _parentReadCache: Map<string, string> = new Map();
     /** 2.6: results of read-only tools pre-executed mid-stream, keyed by name+args. Consumed by executeTool. */
     private _preExecCache = new Map<string, string>();
     /** 2.6: raw token buffer used to detect completed <tool>...</tool> blocks during streaming. */
@@ -2043,10 +2068,12 @@ export class Agent {
         model: string,
         maxTurns: number,
         allowedTools: Set<string> | null,
+        allowedPaths: string[] | null = null,
     ): Promise<string> {
         const subAgent = new Agent(this.workspaceRoot, this.memory, this.codeIndex);
         subAgent.seedPersistentApprovals(['edit_file', 'write_file', 'run_command', 'edit_file_at_line']);
         if (allowedTools) { subAgent._allowedTools = allowedTools; }
+        if (allowedPaths) { subAgent._pathAllowlist = allowedPaths; }
         subAgent._isSubagent = true;
 
         const outputParts: string[] = [];
@@ -2083,11 +2110,31 @@ export class Agent {
         };
 
         this.postFn({ type: 'subagentStart', id: saId, prompt: prompt.slice(0, 120) });
+        // Step 19: inject parent's read cache so the sub-agent doesn't re-read files
+        // the parent already read. Capped at 5 files / 60k chars to bound prompt size.
+        let effectivePrompt = prompt;
+        if (this._parentReadCache.size > 0) {
+            const entries = Array.from(this._parentReadCache.entries()).slice(0, 5);
+            let budget = 60_000;
+            const sections: string[] = [];
+            for (const [rel, content] of entries) {
+                if (budget <= 0) break;
+                const capped = content.length > budget ? content.slice(0, budget) : content;
+                budget -= capped.length;
+                sections.push(`### ${rel}
+${capped}`);
+            }
+            if (sections.length > 0) {
+                const sep = String.fromCharCode(10, 10);
+                effectivePrompt = `${prompt}${sep}[PRE-LOADED FILE CONTENT — already read by the parent agent. Do NOT re-read these files unless they changed on disk since this prompt was written:]${sep}${sections.join(sep)}`;
+                logInfo(`[delegate_task] Injected ${sections.length} parent-read file(s) into sub-agent prompt (${sections.join(', ').length} chars total)`);
+            }
+        }
         this.postFn({ type: 'agentStatus', turn: 0, maxTurns: 0, phase: 'subagent', subagentPrompt: prompt.slice(0, 80) });
         // Capture parent abort streak before subagent runs; restore if subagent succeeds
         const parentAbortsBefore = this._consecutiveAborts;
         try {
-            await subAgent.run(prompt, model, dtPost as PostFn);
+            await subAgent.run(effectivePrompt, model, dtPost as PostFn);
             // Subagent produced a result — parent's abort streak is resolved
             this._consecutiveAborts = 0;
         } catch (err) {
@@ -4889,7 +4936,7 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     if (typeof args.limit === 'string' && /^\d+$/.test(args.limit)) { args = { ...args, limit: parseInt(args.limit, 10) }; }
                 }
 
-                // â"€â"€ Path auto-recovery for edit tools â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
+                // ── Path auto-recovery for edit tools ─────────────────────────────────────
                 // gemma4 occasionally drops the `path` arg from edit_file/edit_file_at_line
                 // mid-spiral. If the path is missing but we read a file this turn, infer it.
                 if ((name === 'edit_file' || name === 'edit_file_at_line' || name === 'write_file') && !args.path) {
@@ -4897,6 +4944,18 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     if (lastRead) {
                         logWarn(`[agent] ${name} called without path -- auto-recovering from last read: ${lastRead}`);
                         args = { ...args, path: lastRead };
+                    }
+                }
+
+                // ── Sub-agent path allowlist enforcement ──────────────────────────────────
+                // If this agent is a subagent with a path allowlist, block writes outside it.
+                if (this._pathAllowlist && (name === 'write_file' || name === 'edit_file' || name === 'edit_file_at_line')) {
+                    const targetPath = String(args.path ?? '').replace(/\\/g, '/').toLowerCase();
+                    const allowed = this._pathAllowlist.some(prefix => targetPath.startsWith(prefix));
+                    if (!allowed) {
+                        logWarn(`[subagent-path] Blocked ${name} -- path "${targetPath}" not in allowlist [${this._pathAllowlist.join(', ')}]`);
+                        post({ type: 'toolResult', id: `t_${Date.now()}`, name, success: false, preview: '(blocked: path not in subagent allowlist)' });
+                        continue;
                     }
                 }
 
@@ -8276,16 +8335,17 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
             ctxBudgetNote = `[CONTEXT LOW: ${Math.round(remainingPct)}% remaining (~${Math.round(remainingTokens / 1000)}k tokens). If writing code, output ONE function or section at a time. After each chunk, stop and ask the user to confirm before continuing. Do not attempt to write an entire file in one response.]`;
         } else if (remainingPct < 30) {
             ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining. Continue the task normally — use search_files or offset+limit reads when possible to keep tool results small.]`;
-        } else if (contextStats.usagePercentage >= 50) {
-            ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining.]`;
         } else {
-            ctxBudgetNote = `[Context: ${Math.round(contextStats.usagePercentage)}% used, ~${Math.round(remainingTokens / 1000)}k tokens remaining.]`;
+            // Context is comfortable (≥30% remaining) — no note needed; don't mention context at all
+            // so the agent doesn't self-censor or waste tokens on context housekeeping.
+            ctxBudgetNote = '';
         }
         // Use role:'user' not 'system' — some models (qwen3.8) reject system messages
         // that appear anywhere other than position 0.
         // Item 2.4: append a tool-choice bias note when context is tight
         const toolBiasNote = buildToolBiasNote(remainingPct);
-        const ctxBudgetMsg: OllamaMessage = { role: 'user', content: `[SYSTEM: ${ctxBudgetNote}${toolBiasNote}]` };
+        const ctxBudgetContent = ctxBudgetNote || toolBiasNote ? `[SYSTEM: ${ctxBudgetNote}${toolBiasNote}]` : '';
+        const ctxBudgetMsg: OllamaMessage | null = ctxBudgetContent ? { role: 'user', content: ctxBudgetContent } : null;
 
         post({ type: 'streamStart' });
 
@@ -8410,7 +8470,7 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
             };
             const result = await streamChatRequest(
                 effectiveModel,
-                [{ role: 'system', content: systemContent }, ...this.history, ...(memoryNudgeMsg ? [memoryNudgeMsg] : []), ...(projectNudgeMsg ? [projectNudgeMsg] : []), ctxBudgetMsg],
+                [{ role: 'system', content: systemContent }, ...this.history, ...(memoryNudgeMsg ? [memoryNudgeMsg] : []), ...(projectNudgeMsg ? [projectNudgeMsg] : []), ...(ctxBudgetMsg ? [ctxBudgetMsg] : [])],
                 tools,
                 onToken,
                 this.stopRef,
@@ -9216,6 +9276,36 @@ If the code looks correct, respond with exactly: OK`;
     }
 
     private async executeTool(
+        name: string,
+        args: Record<string, unknown>,
+        _toolId: string
+    ): Promise<string> {
+        // Step 18: Serialize writes to the same file across concurrent sub-agents.
+        // delegate_task_async can spawn multiple sub-agents that edit the same path;
+        // without this they race (read-modify-write clobber). A static per-path
+        // promise chain guarantees one in-flight write per resolved path.
+        if (this._isSubagent && (name === 'write_file' || name === 'edit_file' || name === 'edit_file_at_line')) {
+            const lockKey = String(args.path ?? '').replace(/\\/g, '/').toLowerCase();
+            if (lockKey) {
+                const prev = Agent._writeLocks.get(lockKey) ?? Promise.resolve();
+                let release!: () => void;
+                const gate = new Promise<void>(res => { release = res; });
+                const chained = prev.then(() => gate, () => gate);
+                Agent._writeLocks.set(lockKey, chained);
+                await prev.catch(() => undefined);
+                try {
+                    return await this.executeToolTraced(name, args, _toolId);
+                } finally {
+                    release();
+                    if (Agent._writeLocks.get(lockKey) === chained) { Agent._writeLocks.delete(lockKey); }
+                }
+            }
+        }
+        return this.executeToolTraced(name, args, _toolId);
+    }
+
+    /** Traced dispatch: runs executeToolImpl with timing/trace hooks. */
+    private async executeToolTraced(
         name: string,
         args: Record<string, unknown>,
         _toolId: string
@@ -10819,6 +10909,8 @@ if errors:
                     // Track as read for read-before-edit guard and path auto-recovery
                     this._trackFileRead(rfPath.toLowerCase());
                     this._trackFileRead(rfRel.toLowerCase());
+                    // Step 19: cache for delegate_task sub-agents (skip re-reads)
+                    if (rfRaw.length <= 200_000) { this._parentReadCache.set(rfRel.toLowerCase(), rfRaw); }
                     this._lastReadFilePath = rfPathRaw; // used for edit path auto-recovery
                     // Warn when the model passed an explicit tiny limit -- prevents re-read spirals
                     const rfExplicitLimit = args.limit !== undefined && args.limit !== null;
@@ -13011,8 +13103,11 @@ ${sampleHtml}
                 const dtAllowedTools = Array.isArray(args.allowed_tools)
                     ? new Set(args.allowed_tools.map(String))
                     : null;
-                logInfo(`[delegate_task] Starting subagent -- model: ${dtModel || 'inherit'}, maxTurns: ${dtMaxTurns}, tools: ${dtAllowedTools ? [...dtAllowedTools].join(',') : 'all'}`);
-                return await this._runSubagent(dtPrompt, dtModel, dtMaxTurns, dtAllowedTools);
+                const dtAllowedPaths = Array.isArray(args.allowed_paths)
+                    ? args.allowed_paths.map(String).map(p => p.replace(/\\/g, '/').toLowerCase())
+                    : null;
+                logInfo(`[delegate_task] Starting subagent -- model: ${dtModel || 'inherit'}, maxTurns: ${dtMaxTurns}, tools: ${dtAllowedTools ? [...dtAllowedTools].join(',') : 'all'}, paths: ${dtAllowedPaths ? dtAllowedPaths.join(',') : 'workspace'}`);
+                return await this._runSubagent(dtPrompt, dtModel, dtMaxTurns, dtAllowedTools, dtAllowedPaths);
             }
 
             // â"€â"€ delegate_task_async â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
@@ -13024,10 +13119,13 @@ ${sampleHtml}
                 const dtaAllowedTools = Array.isArray(args.allowed_tools)
                     ? new Set(args.allowed_tools.map(String))
                     : null;
+                const dtaAllowedPaths = Array.isArray(args.allowed_paths)
+                    ? args.allowed_paths.map(String).map(p => p.replace(/\\/g, '/').toLowerCase())
+                    : null;
                 const dtaHandle = `subagent_${++this._asyncHandleCounter}`;
                 logInfo(`[delegate_task_async] Starting background subagent handle=${dtaHandle} -- model: ${dtaModel || 'inherit'}, maxTurns: ${dtaMaxTurns}`);
                 // Start but do NOT await -- store promise so delegate_task_await can collect it
-                this._asyncHandles.set(dtaHandle, this._runSubagent(dtaPrompt, dtaModel, dtaMaxTurns, dtaAllowedTools));
+                this._asyncHandles.set(dtaHandle, this._runSubagent(dtaPrompt, dtaModel, dtaMaxTurns, dtaAllowedTools, dtaAllowedPaths));
                 return `HANDLE: ${dtaHandle}\nSubagent started in background. Call delegate_task_await with this handle when you need the result.`;
             }
 

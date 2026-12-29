@@ -5,6 +5,7 @@ import { logInfo, logError, logWarn, toErrorMessage } from './logger';
 import { MemoryConfig } from './memoryConfig';
 import { QdrantClient, QdrantPoint } from './qdrantClient';
 import { EmbeddingService } from './embeddingService';
+import { cosineSimilarity } from './similarityAnalyzer';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -296,7 +297,20 @@ export class TieredMemoryManager {
                 throw new Error('Memory content cannot be empty');
             }
 
+            // Write gate (Step 24): reject content that is too short to be useful,
+            // or that is pure JSON/code with no prose explanation.
+            const trimmedContent = content.trim();
+            if (trimmedContent.length < 20) {
+                throw new Error('Memory content too short (< 20 chars) — write a complete sentence describing the fact');
+            }
+            // Detect pure JSON/code: starts with { or [ and has no prose sentences
+            const looksLikePureJson = /^[\[{]/.test(trimmedContent) && !/[.!?]\s/.test(trimmedContent.slice(1));
+            if (looksLikePureJson) {
+                throw new Error('Memory content appears to be pure JSON/code with no prose — add a human-readable explanation');
+            }
+
             const trimmed = content.slice(0, TieredMemoryManager.MAX_NOTE_LEN);
+
             const entry: MemoryEntry = {
                 id: `t${tier}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                 tier,
@@ -312,9 +326,47 @@ export class TieredMemoryManager {
             
             const core = this.getCore();
             const tierKey = `tier_${tier}_${this.getTierName(tier)}` as keyof MemoryCore;
-            
+
+            // Write-time dedup (Step 22): if an entry in the same tier is
+            // semantically near-identical (embedding similarity > 0.92), merge
+            // into it (bump accessCount/lastAccessed) instead of adding a dup.
+            // Best-effort: any failure here falls through to a normal add.
+            if (this.embeddingService) {
+                try {
+                    const existing = core[tierKey] || [];
+                    if (existing.length > 0) {
+                        const newEmb = await this.withTimeout(this.embeddingService.generateEmbedding(trimmed), 15_000, 'generateEmbedding');
+                        // Compare against the 20 most recent entries to bound latency.
+                        const candidates = existing.slice(0, 20);
+                        const candTexts = candidates.map(e => e.content);
+                        const candEmbs = await this.withTimeout(this.embeddingService.generateEmbeddings(candTexts), 30_000, 'generateEmbeddings');
+                        for (let i = 0; i < candidates.length; i++) {
+                            if (cosineSimilarity(newEmb, candEmbs[i]) > 0.92) {
+                                // Merge: refresh the existing entry instead of adding a duplicate.
+                                candidates[i].content = trimmed;
+                                candidates[i].lastAccessed = new Date().toISOString();
+                                candidates[i].accessCount += 1;
+                                logInfo(`[memory] Dedup: merged into existing entry ${candidates[i].id} (similarity > 0.92)`);
+                                await this.saveCore(core);
+                                return candidates[i];
+                            }
+                        }
+                    }
+                } catch (err) {
+                    logWarn(`[memory] Write-time dedup skipped: ${toErrorMessage(err)}`);
+                }
+            }
+
             // Always store in local storage (all tiers)
             core[tierKey] = [entry, ...core[tierKey]];
+            
+            // Enforce hard cap of 50 entries per tier (Q5 actionable item).
+            // Tier 0 (critical infrastructure) is exempt from eviction.
+            const MAX_ENTRIES_PER_TIER = 50;
+            if (tier !== 0 && core[tierKey].length > MAX_ENTRIES_PER_TIER) {
+                core[tierKey] = core[tierKey].slice(0, MAX_ENTRIES_PER_TIER);
+            }
+            
             await this.saveCore(core);
 
             // Additionally store in Qdrant for Tiers 4-5 (if available)

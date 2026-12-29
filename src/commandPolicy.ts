@@ -50,6 +50,10 @@ const BUILTIN_DENY: RegExp[] = [
     /(?:^|[;&|{(]\s*)(?:sudo\s+)?(?:shutdown|halt|poweroff)\b/,          // system power commands
     /(?:^|[;&|{(]\s*)(?:sudo\s+)?reboot(?!\s*\d|\s*now\b)(?=\s*$|\s*[;&|])/,  // reboot as standalone command, not "last reboot" arg
     /\binit\s+0\b/,                                     // init 0
+    // curl/wget piped to a shell — remote code execution with no review
+    /(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z|k|fish|python3?|sh|bash|node|perl|ruby)\b/i,
+    // force-push to main/master — rewrites the primary branch history
+    /\bgit\s+push\b(?=[^;&|]*\s(?:--force|-f\b|--force-with-lease(?:-if-includes)?\b))[^;&|]*\s(?:main|master)\b/i,
 ];
 
 /**
@@ -109,6 +113,7 @@ const BUILTIN_CONFIRM: RegExp[] = [
     /\bkill\s+-9\b/i,                                    // kill -9
     /\bkillall\b/i,                                       // killall
     /\btaskkill\s+/i,                                     // taskkill
+    /\bchmod\s+(-[a-zA-Z]*\s+)?777\b/,                    // chmod 777 (world-writable)
 ];
 
 /** Built-in allow list — safe, read-only / build / test commands. */
