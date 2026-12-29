@@ -33,7 +33,7 @@ import { evaluateGate } from './core/consistencyGate';
 import { repairToolJson, fixRawNewlinesInJson, extractEditFileArgs, extractJsonStringValue } from './agentToolJsonRepair';
 import { ShellEnvironment, FilePlan, detectShellEnvironment, buildShellExamples, buildTextModeShellExamples, stripSelectStringPrefixes, extractDocVerificationHints } from './agentShellEnv';
 import { buildSystemPrompt, buildSystemPromptAsync, buildSmallModelSystemPrompt, buildTextModeInstructions, buildSmallModelTextModeInstructions, buildToolBiasNote, snapshotContextFileMtimes, loadHierarchicalContext, buildProjectTypeGuidance, buildProjectTypeGuidanceAsync } from './agentPromptBuilder';
-import { stripXmlArtifacts as _stripXmlArtifacts, normalizeArgVal as _normalizeArgVal, filePathInMsg as _filePathInMsg, filterCompleteLine as _filterCompleteLine, isPlanningLine as _isPlanningLine, escHtml as _escHtml, looksLikePath as _looksLikePath, normalizePath as _normalizePath, requiredParams as _requiredParams, isAbsPath as _isAbsPath, isFilePath as _isFilePath, globToRegex as _globToRegex, globToRegexDeep as _globToRegexDeep, extractKeywords as _extractKeywords, generateBranchSlug as _generateBranchSlug, levenshtein, toolCallDigest, stableStringify, resolveToolName, coerceToolArgs} from './agentLoop';
+import { stripXmlArtifacts as _stripXmlArtifacts, normalizeArgVal as _normalizeArgVal, filePathInMsg as _filePathInMsg, filterCompleteLine as _filterCompleteLine, isPlanningLine as _isPlanningLine, escHtml as _escHtml, looksLikePath as _looksLikePath, normalizePath as _normalizePath, requiredParams as _requiredParams, isAbsPath as _isAbsPath, isFilePath as _isFilePath, globToRegex as _globToRegex, globToRegexDeep as _globToRegexDeep, extractKeywords as _extractKeywords, generateBranchSlug as _generateBranchSlug, levenshtein, toolCallDigest, stableStringify, resolveToolName, coerceToolArgs, coerceArgsBySchema, validateRequiredArgs} from './agentLoop';
 import { safePath as _safePath, resolvePathWithPolicy as _resolvePathWithPolicy, isOsProtectedPath as _isOsProtectedPath, normalizeMsysPath as _normalizeMsysPath } from './pathPolicy';
 import { writePlanFile as _writePlanFile, updatePlanFile as _updatePlanFile, closePlanFile as _closePlanFile } from './planFile';
 import { ReasoningTrace, buildLoopNudge } from './loopDetector';
@@ -1126,6 +1126,8 @@ export class Agent {
     private _lastWrittenFilePath = '';
     /** All paths written this session -- persists across runs to catch cross-turn rewrite spirals */
     private _writtenPathsThisSession = new Set<string>();
+    /** Theme A step 4: rolling window of recent tool-call digests for repeat detection. */
+    private _recentCallDigests: string[] = [];
     /** Track repeated identical tool calls to prevent infinite loops */
     private lastToolSignature = '';
     private consecutiveRepeats = 0;
@@ -1724,7 +1726,8 @@ export class Agent {
             targetPercentage,
             stats.modelLimit,
             stats.systemPromptTokens,
-            stats.memoryTokens
+            stats.memoryTokens,
+            this._writtenPathsThisSession
         );
         let compacted = result.kept;
         let dropped = result.dropped;
@@ -3463,9 +3466,13 @@ export class Agent {
             this.history = [];
         }
         const configuredMax = getConfig().maxTurnsPerSession;
-        const isAuthorizedContinuation = isConfirmation && this._filesChangedThisRun.length === 0
+        // isAuthorizedContinuation: user said "keep going" (or similar) after the agent hit the turn
+        // limit mid-task. Grant the larger budget regardless of whether files were already changed —
+        // the previous guard (_filesChangedThisRun.length === 0) caused every continuation on an
+        // active task to get the 8-turn limit again, triggering repeated premature pauses.
+        const isAuthorizedContinuation = isConfirmation
             && this.history.filter(m => m.role === 'tool').length > 5;
-        const _smallModelTurns = (isSweepTask || isAuthorizedContinuation || isMultiFileRestructure || isMultiFeatureRequest) ? 40 : 8;
+        const _smallModelTurns = (isSweepTask || isAuthorizedContinuation || isMultiFileRestructure || isMultiFeatureRequest) ? 40 : 30;
         // MAX_TURNS is a hard safety ceiling — it should never be the reason a legitimate job stops.
         // The primary stop signals are: isLegitimateStop, idle-turn detector, novelty fingerprint,
         // same-tool limit, and the stall-based budget below.
@@ -9200,6 +9207,36 @@ If the code looks correct, respond with exactly: OK`;
         }
         // Theme A: coerce string-typed numerics/booleans ("limit": "10") to real types.
         args = coerceToolArgs(args);
+
+        // Theme A step 2: schema-driven coercion per the tool's JSON schema
+        // ("50" → 50, "[1,2]" → array, '{"a":1}' → object). Never throws.
+        // Theme A step 3: structured per-field error for missing required args.
+        if (!isMCPTool(name)) {
+            const def = TOOL_DEFINITIONS.find((t: any) => t.function?.name === name) as any;
+            const schema = def?.function?.parameters;
+            if (schema) {
+                args = coerceArgsBySchema(args, schema);
+                const argErr = validateRequiredArgs(args, schema);
+                if (argErr) {
+                    logWarn(`[Theme A] ${argErr} (tool: ${name})`);
+                    return argErr;
+                }
+            }
+        }
+
+        // Theme A step 4: repeated-identical-call detector.
+        // Hash(tool + sorted args); if the exact same call was seen in the last 5,
+        // warn the model instead of silently re-executing.
+        if (!isMCPTool(name)) {
+            const digest = toolCallDigest(name, args);
+            this._recentCallDigests.push(digest);
+            if (this._recentCallDigests.length > 5) { this._recentCallDigests.shift(); }
+            const repeatCount = this._recentCallDigests.filter(d => d === digest).length;
+            if (repeatCount >= 2) {
+                logWarn(`[Theme A] Repeated identical call detected: ${name} (x${repeatCount} in last 5 calls)`);
+                return `[REPEAT DETECTED] You called "${name}" with identical arguments ${repeatCount} times in the last 5 calls. The result will not change. Do something different: try a different approach, a different file, or move on to the next step.`;
+            }
+        }
 
         // 2.6: reuse a result pre-executed mid-stream (read-only tools only).
         {

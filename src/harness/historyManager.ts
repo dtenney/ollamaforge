@@ -9,7 +9,7 @@
  * without a full Agent instance.
  */
 
-import { compactHistory } from '../contextCalculator';
+import { compactHistory, extractToolOutputFacts } from '../contextCalculator';
 import { streamChatRequest } from '../ollamaClient';
 import { getConfig } from '../config';
 import { logInfo, logWarn } from '../logger';
@@ -123,6 +123,13 @@ export class HistoryManager {
             .map(m => `${m.role}: ${m.content.slice(0, 500)}`)
             .join('\n');
 
+        // Theme B (Q2): structured fact extraction for dropped tool outputs.
+        // Pattern-based, deterministic — no LLM round-trip needed.
+        const toolFacts: string[] = [];
+        for (const m of autoDropped) {
+            const fact = extractToolOutputFacts(m);
+            if (fact) { toolFacts.push(fact); }
+        }
         const currentModel = d.currentModel || getConfig().model;
         const taskMsgSnap = d.currentTaskMessage;
 
@@ -157,8 +164,9 @@ export class HistoryManager {
 
                 const memoryEntry = [
                     `[Auto-compact] Session context saved at ${new Date().toISOString()}`,
-                    d.currentTaskMessage ? `Task: ${d.currentTaskMessage}` : '',
+                    taskMsgSnap ? `Task: ${taskMsgSnap}` : '',
                     rawSummary ? `Summary: ${rawSummary}` : '',
+                    toolFacts.length > 0 ? `Tool facts:\n${toolFacts.join('\n')}` : '',
                     d.toolCounters.total > 0
                         ? `Tools: ${d.toolCounters.read} reads, ${d.toolCounters.edit} edits, ${d.toolCounters.shell} shell, ${d.toolCounters.other} other (${d.toolCounters.total} total)`
                         : '',

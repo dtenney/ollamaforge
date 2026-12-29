@@ -360,6 +360,25 @@ export function repairCollapsedArgs(
     }
     if (typeof args.offset === 'string' && /^\d+$/.test(args.offset)) { args = { ...args, offset: parseInt(args.offset, 10) }; }
     if (typeof args.limit === 'string' && /^\d+$/.test(args.limit)) { args = { ...args, limit: parseInt(args.limit, 10) }; }
+
+    // Nested-object repair: if a single string value contains multiple JSON
+    // key-value pairs (e.g. model emitted {"args": "{\"path\": ..., \"limit\": 50}"}),
+    // parse the embedded JSON and merge it into the top-level args.
+    for (const [key, val] of Object.entries(args)) {
+        if (typeof val !== 'string') { continue; }
+        const trimmed = val.trim();
+        if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) { continue; }
+        // Only attempt if the string looks like it contains multiple JSON fields
+        if (!/,\s*"[^"]+"\s*:/.test(trimmed)) { continue; }
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+                logWarn(`[agent] Repaired nested JSON in ${name}.${key} — merged ${Object.keys(parsed).length} fields`);
+                args = { ...args, ...parsed };
+                delete args[key];
+            }
+        } catch { /* not valid JSON — leave as-is */ }
+    }
     return args;
 }
 
@@ -552,4 +571,90 @@ export function coerceToolArgs(args: Record<string, unknown>): Record<string, un
         }
     }
     return changed ? out : args;
+}
+
+// ── Theme A steps 2-3: schema-driven arg coercion + structured required-arg errors ──
+
+/** Minimal JSON-schema property descriptor we read from tool definitions. */
+interface SchemaProp { type?: string; enum?: unknown[]; }
+
+/**
+ * Coerce arg values to the types the tool's JSON schema declares.
+ * Handles: "50" → 50 (number), "true" → true (boolean),
+ * '[1,2]' → [1,2] (array), '{"a":1}' → {a:1} (object).
+ * Never throws — uncoercible values are left as-is (step 3 reports them).
+ */
+export function coerceArgsBySchema(
+    args: Record<string, unknown>,
+    schema: { properties?: Record<string, SchemaProp> } | undefined,
+): Record<string, unknown> {
+    if (!schema || !schema.properties) { return args; }
+    let changed = false;
+    const out: Record<string, unknown> = { ...args };
+    for (const key of Object.keys(out)) {
+        const spec = schema.properties[key];
+        if (!spec || !spec.type) { continue; }
+        const val = out[key];
+        if (typeof val !== 'string') { continue; }
+        const trimmed = val.trim();
+        if (trimmed === '') { continue; }
+        try {
+            if (spec.type === 'number' || spec.type === 'integer') {
+                if (/^-?\d+(\.\d+)?$/.test(trimmed)) { out[key] = Number(trimmed); changed = true; }
+            } else if (spec.type === 'boolean') {
+                const lower = trimmed.toLowerCase();
+                if (lower === 'true' || lower === 'yes' || lower === '1') { out[key] = true; changed = true; }
+                else if (lower === 'false' || lower === 'no' || lower === '0') { out[key] = false; changed = true; }
+            } else if (spec.type === 'array') {
+                if (trimmed.startsWith('[')) {
+                    const parsed = JSON.parse(trimmed);
+                    if (Array.isArray(parsed)) { out[key] = parsed; changed = true; }
+                } else if (trimmed.includes(',')) {
+                    // "a,b,c" → ["a","b","c"] for string arrays
+                    out[key] = trimmed.split(',').map(s => s.trim()).filter(s => s.length > 0);
+                    changed = true;
+                }
+            } else if (spec.type === 'object') {
+                if (trimmed.startsWith('{')) {
+                    const parsed = JSON.parse(trimmed);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) { out[key] = parsed; changed = true; }
+                }
+            }
+        } catch { /* leave as-is; step 3 validation reports it */ }
+    }
+    return changed ? out : args;
+}
+
+/**
+ * Validate required args against the tool schema and produce a per-field
+ * structured error message (step 3). Returns null when args are valid,
+ * otherwise a message listing each missing/wrong-typed field + expected type.
+ */
+export function validateRequiredArgs(
+    args: Record<string, unknown>,
+    schema: { properties?: Record<string, SchemaProp>; required?: string[] } | undefined,
+): string | null {
+    if (!schema || !schema.required || schema.required.length === 0) { return null; }
+    const missing: string[] = [];
+    const wrongType: string[] = [];
+    for (const req of schema.required) {
+        const val = args[req];
+        if (val === undefined || val === null || val === '') {
+            const expected = schema.properties?.[req]?.type ?? 'any';
+            missing.push(`"${req}" (expected type: ${expected})`);
+            continue;
+        }
+        const spec = schema.properties?.[req];
+        if (spec?.type && typeof val !== spec.type && !(spec.type === 'integer' && typeof val === 'number')) {
+            // Only flag when the value is NOT a coercible string (coercion runs first)
+            if (!(typeof val === 'string')) {
+                wrongType.push(`"${req}" got ${Array.isArray(val) ? 'array' : typeof val}, expected ${spec.type}`);
+            }
+        }
+    }
+    if (missing.length === 0 && wrongType.length === 0) { return null; }
+    const parts: string[] = [];
+    if (missing.length > 0) { parts.push(`missing required arg(s): ${missing.join(', ')}`); }
+    if (wrongType.length > 0) { parts.push(`wrong type(s): ${wrongType.join(', ')}`); }
+    return `[INVALID ARGS] ${parts.join('; ')}. Fix the call and retry.`;
 }

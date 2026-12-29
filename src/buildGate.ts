@@ -46,6 +46,32 @@ export function detectTestCommand(workspaceRoot: string): string | null {
 }
 
 /**
+ * Check that the binaries a test command depends on actually exist on PATH.
+ * On Windows/Git Bash a missing binary can make npm exit 0 with no output,
+ * which would silently pass the gate. Returns the list of missing binaries
+ * (empty = all present).
+ */
+export function checkTestTooling(command: string): string[] {
+    const missing: string[] = [];
+    const binaries = new Set<string>();
+    if (/^npm\b/.test(command)) { binaries.add('npm'); }
+    if (/\bnpx\b/.test(command)) { binaries.add('npx'); }
+    if (/\bpytest\b/.test(command)) { binaries.add('pytest'); binaries.add('python3'); }
+    if (/\btsc\b/.test(command)) { binaries.add('npx'); }
+    for (const bin of binaries) {
+        try {
+            execSync(process.platform === 'win32' ? `where ${bin}` : `command -v ${bin}`, {
+                stdio: 'ignore',
+                shell: process.platform === 'win32' ? 'cmd.exe' : '/bin/sh',
+            });
+        } catch {
+            missing.push(bin);
+        }
+    }
+    return missing;
+}
+
+/**
  * Run the detected test command once and report the result.
  * Never throws — all failures are captured into the result so the caller can decide.
  */
@@ -53,6 +79,18 @@ export function runBuildGate(workspaceRoot: string, timeoutMs = 120_000): BuildG
     const command = detectTestCommand(workspaceRoot);
     if (!command) {
         return { ran: false, passed: true, command: null, feedback: null };
+    }
+
+    // Step 15: explicit tool-existence check — a missing binary can exit 0
+    // on some shells, which would silently pass the gate.
+    const missing = checkTestTooling(command);
+    if (missing.length > 0) {
+        return {
+            ran: false,
+            passed: false,
+            command,
+            feedback: `[system: Build/test gate could not run — required tooling missing from PATH: ${missing.join(', ')}. The test command "${command}" was NOT executed; exit 0 does not mean the tests passed. Install the missing tools or fix the test script.]`,
+        };
     }
 
     let stdout = '';
