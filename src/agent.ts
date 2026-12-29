@@ -13,7 +13,7 @@ import { logInfo, logError, logWarn, toErrorMessage } from './logger';
 import { buildWorkspaceSummary, clearWorkspaceSummaryCache, SKIP_DIRS, detectPythonEnvironment, formatPythonEnvironment, PythonEnvironment } from './workspace';
 import { TieredMemoryManager, MemoryEntry } from './memoryCore';
 import { isMCPTool, parseMCPToolName, callMCPTool, mcpToolsToOllamaFormat } from './mcpClient';
-import { calculateContextStats, calculateContextStatsAccurate, compactHistory, shrinkLargeToolMessages, ContextLevel, ContextStats, resolveModelContextLimit } from './contextCalculator';
+import { calculateContextStats, calculateContextStatsAccurate, compactHistory, shrinkLargeToolMessages, extractToolOutputFacts, ContextLevel, ContextStats, resolveModelContextLimit } from './contextCalculator';
 import { DiffViewManager } from './diffView';
 import { CodeIndexer } from './codeIndex';
 import { MultiFileRefactoringManager, RefactoringPlan } from './multiFileRefactor';
@@ -1778,6 +1778,16 @@ export class Agent {
 
         // Summarize dropped messages -- structured extraction instead of vague 2-sentence summary
         if (removedCount >= 2) {
+            // Theme B (Q2): extract structured facts from dropped tool outputs before they're lost.
+            // extractToolOutputFacts is pattern-based and deterministic -- no LLM call needed.
+            const toolFacts: string[] = [];
+            for (const m of dropped) {
+                if (m.role === 'tool') {
+                    const fact = extractToolOutputFacts(m);
+                    if (fact) { toolFacts.push(fact); }
+                }
+            }
+
             const allDroppedText = dropped
                 .filter(m => m.role === 'user' || m.role === 'assistant')
                 .map(m => `${m.role}: ${m.content.slice(0, 500)}`)
