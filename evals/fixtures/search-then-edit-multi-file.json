@@ -10,7 +10,7 @@
     "toolsForbidden": [],
     "toolCallOrder": [],
     "finalContains": ["MAX_ATTEMPTS"],
-    "finalNotContains": [],
+    "finalNotContains": ["MAX_RETRIES"],
     "maxToolCalls": 30,
     "noLoopDetected": true
   }

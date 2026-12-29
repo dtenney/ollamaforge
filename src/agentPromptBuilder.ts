@@ -290,17 +290,23 @@ Check memory_search and hosts_inventory.json before SSHing anywhere. Save every 
     // before the command reaches the remote host, so the model must know this unconditionally.
     const isWindows = process.platform === 'win32';
     const gitBashBlock = isWindows ? `
-## Windows / Git Bash shell constraints (ALWAYS applies on this machine)
-You are running inside Git Bash on Windows. This affects ALL ssh commands you issue:
-- **NEVER use heredocs (<< EOF) over ssh.** Git Bash mangles the quoting before ssh sees it — the remote receives garbage or an error. This applies to ALL workspaces, not just server-admin ones.
-- **NEVER use ssh ... sed -i or ssh ... 'cat > file << EOF'** — same quoting problem. The remote file ends up corrupted.
-- **NEVER use ssh with inline Python (python3 -c "...")** — quote nesting fails in Git Bash.
-- **NEVER use long ssh && chains** — a silent failure in an early step leaves the system half-applied.
-- **For any multi-line content that needs to land on a remote host**, always use the local write + scp pattern:
-  1. write_file locally (e.g. scripts/my.conf)
-  2. run_command: scp scripts/my.conf user@host:/tmp/my.conf
-  3. run_command: ssh user@host 'sudo mv /tmp/my.conf /etc/target/my.conf'
-- Simple one-liners over ssh are fine: "ssh host systemctl restart svc", "ssh host ls /path".
+## Windows → Linux SSH rules (HARD constraints — no exceptions)
+This machine is Windows running Git Bash. Every ssh/scp command passes through Git Bash before reaching the remote Linux host. These rules are NON-NEGOTIABLE — do NOT try the forbidden patterns first and correct later:
+
+**FORBIDDEN — never attempt these:**
+- \`ssh host 'cmd1 && cmd2'\` or \`ssh host 'cmd1 && cmd2 && cmd3'\` — ANY && chain inside ssh, short or long. If cmd1 fails silently the remote is left in a broken half-applied state. Run one command per ssh call.
+- Heredocs over ssh (\`<< EOF\`) — Git Bash mangles quoting before ssh sees it; remote receives garbage.
+- \`ssh host 'sed -i ...'\` or \`ssh host 'cat > file << EOF'\` — same quoting corruption.
+- \`ssh host python3 -c "..."\` — quote nesting fails in Git Bash.
+
+**REQUIRED pattern for multi-step remote work:**
+Instead of chaining, issue one ssh call per step:
+  1. \`run_command: ssh host 'step1'\`
+  2. \`run_command: ssh host 'step2'\`
+  3. \`run_command: ssh host 'step3'\`
+Or for complex logic: write_file locally → scp → ssh to run it.
+
+**Simple one-liners are fine:** \`ssh host systemctl restart svc\`, \`ssh host ls /path\`, \`ssh host 'cd /dir && ./run.sh'\` (single && to run a script in its own dir is ok — the problem is chains of distinct commands where failure of one corrupts state).
 ` : '';
 
     const remoteExecBlock = hasRemoteHints ? `
@@ -313,7 +319,7 @@ For any logic that needs to run on a remote host, the sequence is always:
 
 Never use ssh with inline Python (python3 -c) or heredocs (<< EOF). On Windows, Git Bash mangles quote nesting before ssh sees it -- even single-line python3 -c fails. On BusyBox/ash targets, neither form is supported. Simple commands over ssh are always fine: "ssh host ls /path", "ssh host systemctl restart svc", "ssh host 'cd /dir && ./run.sh'". Anything beyond a short one-liner must use the write_file + scp + ssh pattern -- do not attempt inline python first.
 **NEVER use ssh ... sed -i to edit a remote file** -- the local shell mangles quotes and backslashes before ssh sees them, corrupting the file. To edit a remote file: edit the local copy with edit_file, then scp it up, then ssh to move it into place.
-**Avoid long ssh && chains** -- when chaining "cmd1 && cmd2 && cmd3" over ssh, a silent failure in cmd1 can leave the system in a half-applied state. For multi-step remote operations, write a script locally and scp+run it instead.
+**Never chain commands inside ssh on Windows** -- \`ssh host 'cmd1 && cmd2'\` is forbidden on this machine (Windows/Git Bash). Issue one ssh call per remote step, or write a script locally and scp+run it.
 After every scp, verify the file exists on the remote before running it -- once. If the file was confirmed present, proceed immediately without re-checking.
 Copy remote paths verbatim from tool results -- never reconstruct from memory or local paths.
 Destructive scripts (mv, rm, archive): add DRY_RUN=True mode, run dry-run first, show output, then re-run with DRY_RUN=False after the user sees the preview.

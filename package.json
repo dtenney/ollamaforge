@@ -1,7 +1,7 @@
 {
   "name": "ollamaforge",
   "displayName": "Ollama Forge",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "Local AI coding agent powered by Ollama — memory, code graph, autonomous agent, MCP support. 100% local, no telemetry, no internet required.",
   "publisher": "dtenney",
   "author": {
@@ -54,6 +54,8 @@
     "test:harness": "npm run compile && cross-env NODE_OPTIONS=--max-old-space-size=2048 mocha --exit --require dist/test/vscode-mock.js --timeout 30000 \"dist/test/unit/agentHarness.test.js\"",
     "test:coverage": "npm run compile && cross-env NODE_OPTIONS=--max-old-space-size=2048 c8 mocha --exit --require dist/test/vscode-mock.js \"dist/test/unit/**/*.test.js\"",
     "test:agent-fixes": "npm run compile && cross-env NODE_OPTIONS=--max-old-space-size=2048 mocha --exit --require dist/test/vscode-mock.js \"dist/test/unit/sleepPollDetector.test.js\" \"dist/test/unit/contextBudgetStop.test.js\" \"dist/test/unit/greetingReset.test.js\"",
+    "evals": "npm run compile && cross-env NODE_OPTIONS=--max-old-space-size=2048 node scripts/run-evals.js",
+    "evals:tag": "npm run compile && cross-env NODE_OPTIONS=--max-old-space-size=2048 node scripts/run-evals.js --tag",
     "self-check": "node scripts/self-check.js",
     "verify:deploy": "node scripts/verify-deploy.js"
   },

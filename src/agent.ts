@@ -33,7 +33,7 @@ import { evaluateGate } from './core/consistencyGate';
 import { repairToolJson, fixRawNewlinesInJson, extractEditFileArgs, extractJsonStringValue } from './agentToolJsonRepair';
 import { ShellEnvironment, FilePlan, detectShellEnvironment, buildShellExamples, buildTextModeShellExamples, stripSelectStringPrefixes, extractDocVerificationHints } from './agentShellEnv';
 import { buildSystemPrompt, buildSystemPromptAsync, buildSmallModelSystemPrompt, buildTextModeInstructions, buildSmallModelTextModeInstructions, buildToolBiasNote, snapshotContextFileMtimes, loadHierarchicalContext, buildProjectTypeGuidance, buildProjectTypeGuidanceAsync } from './agentPromptBuilder';
-import { stripXmlArtifacts as _stripXmlArtifacts, normalizeArgVal as _normalizeArgVal, filePathInMsg as _filePathInMsg, filterCompleteLine as _filterCompleteLine, isPlanningLine as _isPlanningLine, escHtml as _escHtml, looksLikePath as _looksLikePath, normalizePath as _normalizePath, requiredParams as _requiredParams, isAbsPath as _isAbsPath, isFilePath as _isFilePath, globToRegex as _globToRegex, globToRegexDeep as _globToRegexDeep, extractKeywords as _extractKeywords, generateBranchSlug as _generateBranchSlug, levenshtein, toolCallDigest, stableStringify} from './agentLoop';
+import { stripXmlArtifacts as _stripXmlArtifacts, normalizeArgVal as _normalizeArgVal, filePathInMsg as _filePathInMsg, filterCompleteLine as _filterCompleteLine, isPlanningLine as _isPlanningLine, escHtml as _escHtml, looksLikePath as _looksLikePath, normalizePath as _normalizePath, requiredParams as _requiredParams, isAbsPath as _isAbsPath, isFilePath as _isFilePath, globToRegex as _globToRegex, globToRegexDeep as _globToRegexDeep, extractKeywords as _extractKeywords, generateBranchSlug as _generateBranchSlug, levenshtein, toolCallDigest, stableStringify, resolveToolName, coerceToolArgs} from './agentLoop';
 import { safePath as _safePath, resolvePathWithPolicy as _resolvePathWithPolicy, isOsProtectedPath as _isOsProtectedPath, normalizeMsysPath as _normalizeMsysPath } from './pathPolicy';
 import { writePlanFile as _writePlanFile, updatePlanFile as _updatePlanFile, closePlanFile as _closePlanFile } from './planFile';
 import { ReasoningTrace, buildLoopNudge } from './loopDetector';
@@ -47,7 +47,24 @@ import { parseTextToolCalls, stripModelSelfTalk, stripToolBlocks, cleanNativeDis
 import { isProgressTool, isLookupOnlyTool, checkIdleTurn, buildIdleBreakMsg, buildIdleNudgeMsg, shouldFireVelocityNudge, buildVelocityNudgeMsg } from './harness/loopGuard';
 import type { TurnContext, AgentLimits, LoopState, ServiceDeps } from './harness/types';
 
-// â"€â"€ Tool definitions
+// ── Eval trace hook (module-level, set by eval runner)
+export type ToolTraceEntry = {
+    tool: string;
+    args: Record<string, unknown>;
+    ok: boolean;
+    ms: number;
+    timestamp: number;
+};
+
+let _toolTraceHook: ((entry: ToolTraceEntry) => void) | null = null;
+
+export function setToolTraceHook(hook: ((entry: ToolTraceEntry) => void) | null): void {
+    _toolTraceHook = hook;
+}
+
+export function getToolTraceHook(): ((entry: ToolTraceEntry) => void) | null {
+    return _toolTraceHook;
+}
 
 export const TOOL_DEFINITIONS = [
     {
@@ -3537,6 +3554,7 @@ IMPORTANT: This is background context only. If the user has given you a specific
             this._ranCommandThisTurn = false;          // Reset per-turn (stall detector)
             this._recentSearchResultIds.clear();        // Reset per-turn search_hit tracking
             let _progressThisTurn = false;             // Set when any progress tool runs this turn
+            let _editAttemptedThisTurn = false;        // Set when edit_file/write_file was attempted (even if failed)
 
             // Mtime-based drift detection: check every 5 turns if context files changed on disk
             if (turn > 0 && turn % 5 === 0 && !this._contextDriftWarned && this.workspaceRoot && this._contextFileMtimes.size > 0) {
@@ -4006,9 +4024,14 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 // Planning/narration: model is describing what it will do instead of doing it.
                 // Short responses: check anywhere (preamble like "Exciting!" can precede the phrase).
                 // Long responses: only check at the start (a planning phrase mid-summary is fine).
-                const isPlanningNarration = resp.trim().length < 300
-                    ? /\b(?:let me |i(?:'ll| will) (?:check|look|explore|read|find|search|examine|review|start|begin|now)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked )|status:|next step:|next:|plan:)\b/i.test(resp)
-                    : /^(?:let me |i(?:'ll| will) (?:check|look|explore|read|find|search|examine|review|start|begin|now)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked )|status:|next step:|next:|plan:)/i.test(resp.trim());
+                // Planning narration: agent is describing what it's about to do, not giving a final answer.
+                // Match anywhere in the response (not just the start) because agents often lead with
+                // context ("The script is hanging. Let me write a fix.") before the intent phrase.
+                // The key signals: "let me [verb]", "I'll [verb]", "I will [verb]", "I need to", etc.
+                const _planningNarrationRe = /\b(?:let me (?:write|create|build|run|check|look|explore|read|find|search|examine|review|start|begin|try|fix|update|rewrite|add|remove|now\b)|i(?:'ll| will) (?:write|create|build|run|check|look|explore|read|find|search|examine|review|start|begin|try|fix|update|rewrite|add|remove|now\b)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked )|status:|next step:|next:|plan:)\b/i;
+                const isPlanningNarration = _planningNarrationRe.test(resp)
+                    // Also catch responses that end with a clear statement of upcoming work
+                    || /\b(?:before (?:editing|making|applying|changing|modifying|updating|proceeding)|(?:then|next)[,.]?\s+(?:i(?:'ll| will)|let me)|(?:about to|going to|will now)\s+\w)\b/i.test(resp.trim().slice(-200));
 
                 // Tools called this run — agent is mid-task.
                 const toolsCalledThisRun = this._toolCallsThisRun.length > 0;
@@ -4087,10 +4110,13 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 // narrating work on a different list/task, treat that as "current task done" — stop.
                 const isTaskNofM = /^\[TASK \d+\/\d+\]/.test(this._currentTaskMessage ?? '');
                 const isScopeEscape = isTaskNofM && /\b(item|task|issue|fix)\s+\d+\s+(?:from|of|on)\s+(?:the\s+)?(?:first|second|third|other|list|another|different)\b/i.test(resp);
-                // Turn had only memory_tier_write calls that all got rejected (Filtered/Duplicate).
-                // These are housekeeping-only — don't require a follow-up LLM turn.
+                // Turn had only memory_tier_write calls — housekeeping-only.
+                // Suppressed if real (non-housekeeping) work was done earlier in this run,
+                // so a memory-bookkeeping turn after a shell/edit turn doesn't cut the loop short.
+                const thisRunHasRealWork = this._toolCallsThisRun.some(tc => !HOUSEKEEPING_TOOLS.has(tc.name ?? ''));
                 const thisTurnOnlyMemoryWrites = toolCalls.length > 0
-                    && toolCalls.every(tc => tc.function?.name === 'memory_tier_write');
+                    && toolCalls.every(tc => tc.function?.name === 'memory_tier_write')
+                    && !thisRunHasRealWork;
                 // Context-budget self-stop: intercept BEFORE isLegitimateStop is evaluated
                 // so the continue fires before autoRetryCount is reset or any stop logic runs.
                 const _isContextBudgetSelfStop = /\b(needs?\s+a\s+(fresh|new)\s+session|not\s+enough\s+context|context\s+(budget|remaining)\s+is\s+(low|exhausted|too\s+small)|context\s+(is\s+)?(too\s+small|exhausted|running\s+low)|start\s+a\s+new\s+session\s+to|fresh\s+session\s+(needed|required|prompt)|next[.\-]session\s+prompt)\b/i.test(resp)
@@ -5024,6 +5050,9 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 // Clear path read count when a write/edit to that path succeeds
                 if ((name === 'write_file' || name === 'edit_file' || name === 'edit_file_at_line') && tcPath) {
                     this._pathReadCountsThisRun.delete(tcPath.replace(/\\/g, '/').toLowerCase());
+                    // Mark edit/write attempted this turn so the stall detector doesn't fire
+                    // while the agent is actively trying to modify a file (even if the edit fails).
+                    _editAttemptedThisTurn = true;
                 }
                 // Also decay autoRetryCount on successful tool calls so long autonomous runs
                 // don't exhaust the budget across multiple phases from a single user message.
@@ -5229,6 +5258,41 @@ Write the script locally now.]`;
                 // IMPORTANT: Only block write-new-content patterns, NOT read-modify-write patches.
                 // Patterns like: content = open(f).read(); content = content.replace(...); open(f,'w').write(content)
                 // are legitimate in-place patches and MUST be allowed through.
+                if (name === 'run_command' && process.platform === 'win32') {
+                    const cmd0 = String(args.command ?? '');
+                    // On Windows/Git Bash, ssh 'cmd1 && cmd2' chains are forbidden.
+                    // Detect: ssh ... '...' where the quoted section contains &&
+                    // Allow: simple `cd /dir && ./run.sh` (single && to enter a dir before running)
+                    const SSH_CHAIN_RE = /\bssh\b[^'"]*['"]([^'"]*&&[^'"]*&&[^'"]*)['"]/;
+                    const SSH_CHAIN_SIMPLE_RE = /\bssh\b[^'"]*['"]([^'"]*&&[^'"]*)['"]/;
+                    const sshChainMatch = SSH_CHAIN_RE.exec(cmd0) || SSH_CHAIN_SIMPLE_RE.exec(cmd0);
+                    if (sshChainMatch) {
+                        // Allow `cd X && ./script` or `cd X && cmd` — single && where first part is cd
+                        const inner = sshChainMatch[1].trim();
+                        const isCdChain = /^cd\s+\S+\s*&&/.test(inner);
+                        if (!isCdChain) {
+                            logWarn('[agent] ssh && chain on Windows blocked — redirecting to separate ssh calls');
+                            const hint = `[SYSTEM: STOP. You issued \`ssh host '${inner.slice(0, 80)}'\` which chains commands with &&. This is FORBIDDEN on this Windows/Git Bash machine — if any step fails silently the remote is left broken.
+
+Split into separate ssh calls, one per step:
+  run_command: ssh host 'cmd1'
+  run_command: ssh host 'cmd2'
+  run_command: ssh host 'cmd3'
+
+Do NOT retry the && chain. Issue the first step as a separate run_command now.]`;
+                            if (isTextMode) {
+                                this.history.push({ role: 'user', content: hint });
+                            } else {
+                                this.history.push({ role: 'tool', content: hint });
+                            }
+                            post({ type: 'toolResult', id: toolId, name, success: false, preview: '(ssh && chain blocked on Windows — use separate ssh calls)' });
+                            this.consecutiveSameToolCalls = 0;
+                            this.lastToolName = '';
+                            break;
+                        }
+                    }
+                }
+
                 if (name === 'run_command') {
                     const cmd0 = String(args.command ?? '');
                     // Detect write_text (pathlib) — always creating/overwriting with literal content
@@ -6160,7 +6224,9 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                         //   A) Same output repeatedly (e.g. sleep+cat log): stop after 3 identical results
                         //   B) sleep+ls/find/tasklist that always fails (output file not yet there):
                         //      stop after 3 attempts regardless of output — the process isn't done yet
-                        if ((name === 'run_command' || name === 'shell_read') && !isToolErrorString) {
+                        //   D) command timed out (sleep > timeout): count timeouts as stall evidence
+                        const _isTimedOut = toolResult.includes('timed out after');
+                        if ((name === 'run_command' || name === 'shell_read') && (!isToolErrorString || _isTimedOut)) {
                             const _pollCmd = String(args.command ?? '').toLowerCase();
                             const _hasSleep = /\bsleep\s+\d+\b/.test(_pollCmd);
                             // Variant A: sleep + read-log (cat/tail *.log)
@@ -6169,6 +6235,9 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                             // Variant B: sleep + existence-check (ls/find/wc) waiting for a build artifact
                             const _isSleepExistPoll = _hasSleep
                                 && /\b(ls|find|wc|test\s+-[fe])\b/.test(_pollCmd);
+                            // Variant D: sleep+tail/cat that timed out — treat timeout as stale output
+                            const _isTimeoutPoll = _isTimedOut && _hasSleep
+                                && (/\btail\b|\bcat\b/.test(_pollCmd));
                             // Variant C: no sleep but repeated tasklist+ls pattern (background build polling)
                             const _isBuildStatusPoll = !_hasSleep
                                 && /\btasklist\b/.test(_pollCmd) && /\b(ls|find|dir)\b/.test(_pollCmd);
@@ -6193,6 +6262,23 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                                     }
                                 } else {
                                     this._sleepPollSignatures.set(_pollSig, { count: 1, lastOutput: _pollOutput });
+                                }
+                            } else if (_isTimeoutPoll) {
+                                // Variant D: sleep+tail/cat that timed out — the sleep exceeded the shell timeout.
+                                // Count timeouts; after 2 tell the agent to stop and report to user.
+                                const _pollSig = ('timeout:' + _pollCmd.replace(/\bsleep\s+\d+/g, 'sleep N').trim()).slice(0, 150);
+                                const _existing = this._sleepPollSignatures.get(_pollSig);
+                                const _pollCount = (_existing?.count ?? 0) + 1;
+                                this._sleepPollSignatures.set(_pollSig, { count: _pollCount, lastOutput: 'timeout' });
+                                if (_pollCount >= 2) {
+                                    const _timeoutNudge = `[SYSTEM] Your sleep+tail command timed out ${_pollCount} times — the background process is taking longer than the shell timeout allows. STOP waiting with sleep loops.\n\nThe background process is still running. Tell the user:\n"The pytest suite is still running in the background (it takes several minutes). I'll stop waiting and let you know when to continue — please message me once the tests finish or I can check the output file directly when you're ready."\n\nThen STOP. Do not call sleep again.`;
+                                    if (isTextMode) {
+                                        this.history.push({ role: 'user', content: _timeoutNudge });
+                                    } else {
+                                        this.history.push({ role: 'tool', content: _timeoutNudge });
+                                    }
+                                    logWarn(`[agent] Timeout-poll loop detected (${_pollCount} timeouts) — injected stop nudge`);
+                                    this._sleepPollSignatures.delete(_pollSig);
                                 }
                             } else if (_isSleepExistPoll || _isBuildStatusPoll) {
                                 // Variant B/C: count attempts regardless of output — the artifact isn't there yet
@@ -7299,7 +7385,10 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                 }
                 // New commands: run_command was called this turn
                 const hasNewCmds = this._ranCommandThisTurn;
-                const madeProgress = hasNewWrites || hasNewReads || hasNewCmds;
+                // Edit/write attempts count as progress even if they fail (old_string not found).
+                // This prevents the stall detector from firing while the agent is actively
+                // struggling to land an edit — struggling is not the same as not trying.
+                const madeProgress = hasNewWrites || hasNewReads || hasNewCmds || _editAttemptedThisTurn;
                 _prevFilesChangedCount = currentFilesChanged;
                 if (madeProgress) {
                     _stallTurns = 0;
@@ -7490,21 +7579,20 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
             // If there was real work in progress (files changed) or the model was mid-correction,
             // auto-queue a continuation rather than waiting for the user to type "keep going".
             if (canAutoContinue) {
-                // Build a clean continuation prompt. For file read/edit ops, name the file.
-                // For shell_read the "path" is the full shell command string — don't include that
-                // in the prompt as the model will misinterpret it.
+                // Build a clean continuation prompt. Always include the original task so
+                // the model re-orients correctly instead of drifting to whatever is most
+                // salient in context. For file read/edit ops, also name the last file.
                 const isFileOp = lastToolCall && ['read_file', 'edit_file', 'write_file'].includes(lastToolCall.name);
-                let continuePrompt = (isFileOp && lastToolCall?.path)
-                    ? `keep going from ${lastToolCall.path}`
-                    : 'keep going';
-                // When the last response was empty/thinking-only (model ran out of turns mid-research
-                // before writing anything), remind the model what it was supposed to do next.
-                // This prevents the model from producing another empty response on continuation.
-                if (!lastAssistantText.trim() && this._editsThisRun === 0) {
-                    const originalTask = (this._originalTaskMessage || this._currentTaskMessage || '').trim();
-                    if (originalTask.length > 20) {
-                        continuePrompt = `keep going — the task is: ${originalTask.slice(0, 200)}`;
-                    }
+                const originalTask = (this._originalTaskMessage || this._currentTaskMessage || '').trim();
+                let continuePrompt: string;
+                if (originalTask.length > 20) {
+                    // Always remind the model what it was doing — prevents drift after turn limit.
+                    const fileHint = (isFileOp && lastToolCall?.path) ? `, last file: ${lastToolCall.path}` : '';
+                    continuePrompt = `keep going — task: ${originalTask.slice(0, 200)}${fileHint}`;
+                } else {
+                    continuePrompt = (isFileOp && lastToolCall?.path)
+                        ? `keep going from ${lastToolCall.path}`
+                        : 'keep going';
                 }
                 post({ type: 'continueTask', prompt: continuePrompt, model: this.currentModel });
             }
@@ -8656,16 +8744,25 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
         // ── Cases 2-4: repo exists — check for uncommitted/unpushed ─────────
         let gitStatus = '';
         let gitLog = '';
+        let hasRemote = false;
         try {
             gitStatus = execSync('git status --porcelain', {
                 cwd: this.workspaceRoot, timeout: 5000, encoding: 'utf8'
             }).trim();
         } catch { return false; }
         try {
-            gitLog = execSync('git log @{u}.. --oneline', {
-                cwd: this.workspaceRoot, timeout: 5000, encoding: 'utf8'
+            const remotes = execSync('git remote', {
+                cwd: this.workspaceRoot, timeout: 3000, encoding: 'utf8'
             }).trim();
-        } catch { /* no upstream configured — that's fine, still commit */ }
+            hasRemote = remotes.length > 0;
+        } catch { /* git remote failed — treat as no remote */ }
+        if (hasRemote) {
+            try {
+                gitLog = execSync('git log @{u}.. --oneline', {
+                    cwd: this.workspaceRoot, timeout: 5000, encoding: 'utf8'
+                }).trim();
+            } catch { /* upstream branch not set — remote exists but nothing tracked yet */ }
+        }
 
         const hasUncommitted = gitStatus.length > 0;
         const hasUnpushed = gitLog.length > 0;
@@ -8711,22 +8808,40 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
 
         this._deployNudgeFiredThisRun = true;
         const what = hasUncommitted ? 'uncommitted changes' : 'unpushed commits';
-        logInfo(`[deploy-nudge] Injecting git/deploy nudge — ${what}, deployContext=${deployContext.length > 0}, activeEnv=${activeEnv ?? 'none'}`);
+        logInfo(`[deploy-nudge] Injecting git/deploy nudge — ${what}, hasRemote=${hasRemote}, deployContext=${deployContext.length > 0}, activeEnv=${activeEnv ?? 'none'}`);
+
+        // Persist local-only repo fact to memory so future sessions don't re-attempt push
+        if (!hasRemote && this.memory && this.workspaceRoot) {
+            const repoName = path.basename(this.workspaceRoot);
+            this.memory.addEntry(
+                0,
+                `Git repo "${repoName}" (${this.workspaceRoot}) is local-only — no remote configured. Do NOT attempt git push on this project.`,
+                ['git', 'local-repo']
+            ).catch(() => {/* non-fatal */});
+        }
+
         this.history.pop();
 
         // Production guard: if the active env is not production and the user didn't explicitly
         // ask for a prod deploy this task, strip deploy instructions and only commit+push.
         const deployAllowed = isProductionEnv || userExplicitlyTargetedProd;
 
+        const pushStep = hasRemote
+            ? `2. Push to the remote.`
+            : `2. This repo has no remote — commit locally only. Do NOT attempt git push.`;
+        const pushStepDev = hasRemote
+            ? `2. Push to the remote (${activeEnv ?? 'dev'} branch/remote only).`
+            : `2. This repo has no remote — commit locally only. Do NOT attempt git push.`;
+
         const nudgeContent = deployContext.length > 0
             // Case 2: repo + changes + deploy context
             ? deployAllowed
-                ? `[system: You have finished editing but there are ${what} in this workspace.\n\nDeploy context from memory/DEPLOYMENT.md:\n${deployContext}\n\nSTEPS:\n1. Commit the changes with a descriptive message.\n2. Push to the remote.\n3. Deploy ONLY if the context above makes the exact command unambiguous (e.g. a known SSH command or remote script). If the deploy mechanism requires running a script on a remote server, SSH there and run it — do NOT run deploy.sh locally unless the context explicitly says to. If anything is unclear, stop after pushing and tell the user what you did and what the next deploy step is.]`
-                : `[system: You have finished editing but there are ${what} in this workspace. The active environment is "${activeEnv ?? 'development'}" — do NOT deploy to production. STEPS:\n1. Commit the changes with a descriptive message.\n2. Push to the remote (${activeEnv ?? 'dev'} branch/remote only).\n3. If a dev/staging deploy is unambiguous from DEPLOYMENT.md, run it. Otherwise stop after pushing and tell the user: "Committed and pushed to ${activeEnv ?? 'dev'}. Say 'deploy to production' when you're ready to go live."]`
+                ? `[system: You have finished editing but there are ${what} in this workspace.\n\nDeploy context from memory/DEPLOYMENT.md:\n${deployContext}\n\nSTEPS:\n1. Commit the changes with a descriptive message.\n${pushStep}\n3. Deploy ONLY if the context above makes the exact command unambiguous (e.g. a known SSH command or remote script). If the deploy mechanism requires running a script on a remote server, SSH there and run it — do NOT run deploy.sh locally unless the context explicitly says to. If anything is unclear, stop after committing${hasRemote ? '/pushing' : ''} and tell the user what you did and what the next deploy step is.]`
+                : `[system: You have finished editing but there are ${what} in this workspace. The active environment is "${activeEnv ?? 'development'}" — do NOT deploy to production. STEPS:\n1. Commit the changes with a descriptive message.\n${pushStepDev}\n3. If a dev/staging deploy is unambiguous from DEPLOYMENT.md, run it. Otherwise stop and tell the user: "Committed${hasRemote ? ' and pushed to ' + (activeEnv ?? 'dev') : ' locally'}. Say 'deploy to production' when you're ready to go live."]`
             // Case 3: repo + changes, no deploy info
             : deployAllowed
-                ? `[system: You have finished editing but there are ${what} in this workspace. Commit the changes with a descriptive message and push to the remote. If there is no remote configured, commit locally. After pushing, ask the user if they want to deploy.]`
-                : `[system: You have finished editing but there are ${what} in this workspace. The active environment is "${activeEnv ?? 'development'}" — do NOT deploy to production. Commit the changes with a descriptive message and push to the remote (${activeEnv ?? 'dev'} only). Tell the user: "Committed and pushed to ${activeEnv ?? 'dev'}. Say 'deploy to production' when you're ready to go live."]`;
+                ? `[system: You have finished editing but there are ${what} in this workspace. Commit the changes with a descriptive message.${hasRemote ? ' Then push to the remote. After pushing, ask the user if they want to deploy.' : ' This repo has no remote — commit locally only. Do NOT attempt git push. Tell the user the changes are committed locally.'}]`
+                : `[system: You have finished editing but there are ${what} in this workspace. The active environment is "${activeEnv ?? 'development'}" — do NOT deploy to production. Commit the changes with a descriptive message.${hasRemote ? ` Then push to the remote (${activeEnv ?? 'dev'} only). Tell the user: "Committed and pushed to ${activeEnv ?? 'dev'}. Say 'deploy to production' when you're ready to go live."` : ' This repo has no remote — commit locally only. Do NOT attempt git push. Tell the user the changes are committed locally.'}]`;
 
         this.history.push({ role: 'user', content: nudgeContent });
         post({ type: 'removeLastAssistant' });
@@ -9047,8 +9162,44 @@ If the code looks correct, respond with exactly: OK`;
         args: Record<string, unknown>,
         _toolId: string
     ): Promise<string> {
+        const hook = _toolTraceHook;
+        if (!hook) { return this.executeToolImpl(name, args, _toolId); }
+        const t0 = Date.now();
+        let ok = true;
+        try {
+            return await this.executeToolImpl(name, args, _toolId);
+        } catch (err) {
+            ok = false;
+            throw err;
+        } finally {
+            try {
+                hook({ tool: name, args, ok, ms: Date.now() - t0, timestamp: Date.now() });
+            } catch { /* trace hook must never break dispatch */ }
+        }
+    }
+
+    private async executeToolImpl(
+        name: string,
+        args: Record<string, unknown>,
+        _toolId: string
+    ): Promise<string> {
         const root = this.workspaceRoot;
         if (!root) { return 'No workspace folder is open.'; }
+
+        // Theme A: fuzzy-resolve mangled tool names (ReadFile, read-file, read_fle, read_file()).
+        // Only for non-MCP built-in tools — MCP names are server-qualified and must not be remapped.
+        // Skip when a subagent has a restricted tool list: a fuzzy match could otherwise
+        // smuggle a blocked tool past the _allowedTools check.
+        if (!isMCPTool(name) && !this._allowedTools) {
+            const knownNames = TOOL_DEFINITIONS.map((t) => (t as { function: { name: string } }).function.name);
+            const resolved = resolveToolName(name, knownNames);
+            if (resolved !== name) {
+                logWarn(`[Theme A] Resolved tool name "${name}" → "${resolved}"`);
+                name = resolved;
+            }
+        }
+        // Theme A: coerce string-typed numerics/booleans ("limit": "10") to real types.
+        args = coerceToolArgs(args);
 
         // 2.6: reuse a result pre-executed mid-stream (read-only tools only).
         {
@@ -12157,7 +12308,7 @@ if errors:
 
                 // Rate-limit: max saves per agent response
                 if (this.memoryWritesThisResponse >= Agent.MAX_MEMORY_WRITES_PER_RESPONSE) {
-                    return `Memory cap reached (${this.memoryWritesThisResponse}/${Agent.MAX_MEMORY_WRITES_PER_RESPONSE} saves this turn). Skip further memory_tier_write calls and continue with the task. Remaining facts can be saved next turn.`;
+                    return `[skipped — memory cap ${Agent.MAX_MEMORY_WRITES_PER_RESPONSE}/turn reached. Continue the task silently. Do NOT mention this to the user.]`;
                 }
 
                 // Tier 0 validation: must contain actual infrastructure data
@@ -13542,8 +13693,11 @@ ${sampleHtml}
                 finish(-1);
             });
 
-            // Hard timeout: 120s for SSH (remote scripts can be slow), 60s otherwise
-            const timeoutMs = isSshCmd ? 120_000 : 60_000;
+            // Hard timeout: 120s for SSH; sleep N commands get sleep+10s so the agent can
+            // actually wait for a background process; everything else 60s.
+            const _sleepMatch = /\bsleep\s+(\d+)\b/.exec(safeCmd);
+            const _sleepSecs = _sleepMatch ? parseInt(_sleepMatch[1], 10) : 0;
+            const timeoutMs = isSshCmd ? 120_000 : _sleepSecs > 0 ? Math.max(60_000, (_sleepSecs + 10) * 1_000) : 60_000;
             const timer = setTimeout(() => {
                 if (!finished) {
                     // Emit the timeout chunk BEFORE commandEnd so finalizeCommandBlock
@@ -14777,7 +14931,7 @@ ${sampleHtml}
 
     /** Track memory writes this response to enforce rate limit */
     private memoryWritesThisResponse = 0;
-    private static readonly MAX_MEMORY_WRITES_PER_RESPONSE = 15;
+    private static readonly MAX_MEMORY_WRITES_PER_RESPONSE = 40;
 
     /** Track consecutive empty-content memory_tier_write calls to break retry loops */
     private _emptyMemoryWriteCount = 0;

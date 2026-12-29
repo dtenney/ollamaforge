@@ -241,6 +241,25 @@ export interface TurnContext {
     callModel: (messages: OllamaMessage[], model: string, onToken: (t: string) => void) => Promise<StreamResult>;
 }
 
+// ── Eval Trace ───────────────────────────────────────────────────────────────
+
+/** One recorded tool call, appended to EvalTraceSink during an eval run. */
+export interface EvalTraceEntry {
+    tool: string;
+    args: Record<string, unknown>;
+    /** true = returned a result, false = threw or returned an error string */
+    ok: boolean;
+    /** Wall-clock milliseconds for the tool call */
+    ms: number;
+}
+
+/**
+ * Optional trace collector injected into ToolDispatchContext during eval runs.
+ * When present, toolDispatcher appends an EvalTraceEntry after every dispatch.
+ * In production (non-eval) runs this field is undefined — zero overhead.
+ */
+export type EvalTraceSink = EvalTraceEntry[];
+
 // ── ToolDispatchContext (Phase 3) ────────────────────────────────────────────
 
 /**
@@ -252,6 +271,8 @@ export interface ToolDispatchContext {
     memory: TieredMemoryManager | null;
     codeIndex: CodeIndexer | null;
     codeGraph: unknown;
+    /** Optional eval trace collector — undefined in production runs. */
+    traceSink?: EvalTraceSink;
     diffViewManager: DiffViewManager;
     refactorManager: MultiFileRefactoringManager;
     activeSkill: SkillManifest | undefined;

@@ -297,7 +297,8 @@ export function streamChatRequest(
         // Do NOT send reasoning_effort here — it only works on /v1/chat/completions (OpenAI compat).
         // keep_alive: how long Ollama holds the model in GPU memory after the request.
         // Configured by the user; defaults to '10m' to avoid cold-start latency on consecutive calls.
-        if (cfg.keepAlive) { payload.keep_alive = cfg.keepAlive; }
+        // Ollama rejects bare integers like "-1" ("missing unit in duration") — normalize.
+        if (cfg.keepAlive) { payload.keep_alive = normalizeKeepAlive(cfg.keepAlive); }
 
         const body = JSON.stringify(payload);
         const thinkVal = (payload as Record<string, unknown>).think;
@@ -974,12 +975,28 @@ export async function generateChatTitle(
 }
 
 /**
+ * Normalize a keep_alive value for the Ollama API.
+ * Ollama rejects bare integers like "-1" with HTTP 400 "missing unit in duration".
+ * Accepts duration strings ("10m", "1h", "infinite") and bare numbers (treated as seconds).
+ */
+export function normalizeKeepAlive(value: string | number): string {
+    const s = String(value).trim();
+    if (s === '' || s === '0') { return '0s'; }
+    // Already has a unit suffix (m/s/h/ms) or is a keyword Ollama accepts.
+    if (/^[-+]?\d+(\.\d+)?(ns|us|ms|s|m|h)$/.test(s) || s === 'infinite') { return s; }
+    // Bare integer (e.g. "-1", "60") — Ollama interprets bare numbers as seconds,
+    // but rejects negatives without a unit; append 's' to make it explicit.
+    if (/^[-+]?\d+(\.\d+)?$/.test(s)) { return `${s}s`; }
+    return s;
+}
+
+/**
  * Send a keep-alive (empty generate) to Ollama to pre-load the model into GPU memory.
  * Fires-and-forgets — any error is silently ignored.
  */
 export function keepAliveModel(model: string): void {
     const { hostname, port } = getEndpoint();
-    const keepAlive = getConfig().keepAlive || '-1';
+    const keepAlive = normalizeKeepAlive(getConfig().keepAlive || '-1');
     const body = JSON.stringify({ model, keep_alive: keepAlive, prompt: '', stream: false });
     try {
         const req = makeRequest(

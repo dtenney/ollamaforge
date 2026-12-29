@@ -487,3 +487,69 @@ export function levenshtein(a: string, b: string): number {
     }
     return dp[m][n];
 }
+
+// ── Theme A: fuzzy tool-name resolution + arg type coercion ──────────────────
+
+/**
+ * Resolve a possibly-mangled tool name to a known tool name.
+ *
+ * Handles the common small-model failure modes:
+ *   - case differences          ReadFile → read_file
+ *   - separator differences     readFile / read-file / readfile → read_file
+ *   - typos                    read_fle → read_file (levenshtein ≤ 2)
+ *   - suffix noise             read_file() / read_file: → read_file
+ *
+ * Returns the canonical name, or `name` unchanged if nothing matches confidently.
+ */
+export function resolveToolName(name: string, knownNames: string[]): string {
+    if (knownNames.includes(name)) { return name; }
+    // Strip trailing punctuation/parens noise: "read_file()" → "read_file"
+    const stripped = name.replace(/[()\s:]+$/, '');
+    if (knownNames.includes(stripped)) { return stripped; }
+
+    const norm = (s: string) => s.toLowerCase().replace(/[-_\s]/g, '');
+    const strippedNorm = norm(stripped);
+    for (const t of knownNames) {
+        if (norm(t) === strippedNorm) { return t; }
+    }
+    // Fuzzy: levenshtein on the normalized form, threshold scaled to name length
+    let best: string | null = null;
+    let bestDist = Infinity;
+    for (const t of knownNames) {
+        const d = levenshtein(strippedNorm, norm(t));
+        if (d < bestDist) { bestDist = d; best = t; }
+    }
+    const threshold = strippedNorm.length <= 6 ? 1 : 2;
+    if (best !== null && bestDist <= threshold) { return best; }
+    return name;
+}
+
+/**
+ * Coerce arg values to the types the tool schema expects.
+ *
+ * Small models frequently emit `"limit": "10"` or `"backup": "true"` — the
+ * handlers then fail on typeof checks or produce NaN. This pass coerces
+ * numeric-looking strings to numbers and boolean-looking strings to booleans
+ * for the well-known arg names. Unknown arg names are left untouched.
+ */
+const NUMERIC_ARG_NAMES = new Set(['offset', 'limit', 'width', 'height', 'depth', 'max_turns', 'max_sources', 'interval_hours', 'count', 'start_line', 'end_line', 'task_id']);
+const BOOL_ARG_NAMES = new Set(['backup', 'force', 'dry_run', 'center']);
+
+export function coerceToolArgs(args: Record<string, unknown>): Record<string, unknown> {
+    let changed = false;
+    const out: Record<string, unknown> = { ...args };
+    for (const key of Object.keys(out)) {
+        const val = out[key];
+        if (typeof val !== 'string') { continue; }
+        const trimmed = val.trim();
+        if (NUMERIC_ARG_NAMES.has(key) && trimmed !== '' && /^-?\d+(\.\d+)?$/.test(trimmed)) {
+            out[key] = Number(trimmed);
+            changed = true;
+        } else if (BOOL_ARG_NAMES.has(key)) {
+            const lower = trimmed.toLowerCase();
+            if (lower === 'true' || lower === 'yes' || lower === '1') { out[key] = true; changed = true; }
+            else if (lower === 'false' || lower === 'no' || lower === '0') { out[key] = false; changed = true; }
+        }
+    }
+    return changed ? out : args;
+}

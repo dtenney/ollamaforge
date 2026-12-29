@@ -148,3 +148,33 @@ export function createToolRegistry(fallbackAgent: AgentWithToolExecution): ToolR
     registry.setFallback((toolName, args) => fallbackDispatcher.dispatch(toolName, args));
     return registry;
 }
+
+// ── EvalTracingDispatcher ─────────────────────────────────────────────────────
+
+import type { EvalTraceSink } from './types';
+
+/**
+ * Wraps any dispatcher and records every call to an EvalTraceSink.
+ * Used by the eval runner — has zero overhead in production (not instantiated).
+ */
+export class EvalTracingDispatcher {
+    constructor(
+        private readonly inner: { dispatch(toolName: string, args: Record<string, unknown>): Promise<string> },
+        private readonly sink: EvalTraceSink,
+    ) {}
+
+    async dispatch(toolName: string, args: Record<string, unknown>): Promise<string> {
+        const t0 = Date.now();
+        let ok = true;
+        try {
+            const result = await this.inner.dispatch(toolName, args);
+            ok = !result.startsWith('[') || !result.includes('error');
+            return result;
+        } catch (err) {
+            ok = false;
+            throw err;
+        } finally {
+            this.sink.push({ tool: toolName, args, ok, ms: Date.now() - t0 });
+        }
+    }
+}

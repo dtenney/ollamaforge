@@ -174,40 +174,62 @@ function addStoredAssistantMessage(content, timestamp) {
 function addStoredToolCall(content) {
     hideWelcome();
     const lines = content.split('\n');
-    const header = lines[0] || '';
+    const headerLine = lines[0] || '';
     const output = lines.slice(1).join('\n').trim();
-    const ok = header.startsWith('✓');
-    const icon = ok ? '✓' : '✗';
-    const cmdMatch = header.match(/`([^`]+)`/);
-    const cmdText = cmdMatch ? cmdMatch[1] : header.replace(/^[✓✗]\s*/, '');
+    const ok = headerLine.startsWith('✓');
+    const cmdMatch = headerLine.match(/`([^`]+)`/);
+    const cmdText = cmdMatch ? cmdMatch[1] : headerLine.replace(/^[✓✗]\s*/, '');
+
+    const isSsh = /^\s*(ssh|scp|sftp)\s/i.test(cmdText);
+    const label = isSsh ? 'Shell (SSH)' : 'Shell';
+    const cmdDisplay = cmdText.length > 80 ? cmdText.slice(0, 77) + '…' : cmdText;
 
     const div = document.createElement('div');
-    div.className = 'cmd-block stored-tool-call';
+    // Collapsed by default — same as finalized live blocks
+    div.className = 'cmd-block stored-tool-call' + (ok ? ' success' : ' error');
     div.style.opacity = '0.85';
 
     const headerEl = document.createElement('div');
-    headerEl.className = 'cmd-header';
-    headerEl.style.cursor = output ? 'pointer' : 'default';
+    headerEl.className = 'cmd-header' + (output ? ' clickable' : '');
+    headerEl.title = cmdText;
     headerEl.innerHTML =
-        `<span class="cmd-status ${ok ? 'cmd-ok' : 'cmd-err'}">${icon}</span>` +
-        `<span class="cmd-name">${escHtml(cmdText)}</span>` +
-        (output ? `<span class="cmd-toggle" style="margin-left:auto;font-size:0.75em;opacity:0.6">▶</span>` : '');
-
+        `<span class="cmd-icon">⚡</span>` +
+        `<span class="cmd-type">${escHtml(label)}</span>` +
+        `<span class="cmd-label">${escHtml(cmdDisplay)}</span>`;
     div.appendChild(headerEl);
 
     if (output) {
-        const bodyEl = document.createElement('pre');
-        bodyEl.className = 'cmd-output';
-        bodyEl.style.display = 'none';
-        bodyEl.textContent = output;
+        const outputLines = output.split('\n').filter(l => l.trim()).length;
+
+        const badge = document.createElement('span');
+        badge.className = 'cmd-exit';
+        badge.textContent = `${ok ? '✓ exit 0' : '✗'}  ${outputLines} line${outputLines !== 1 ? 's' : ''}`;
+        badge.style.color = ok ? '#4ec94e' : '#f44747';
+        headerEl.appendChild(badge);
+
+        const arrow = document.createElement('span');
+        arrow.className = 'cmd-toggle';
+        arrow.textContent = '▶';
+        headerEl.appendChild(arrow);
+
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'cmd-body';
+        const outputEl = document.createElement('div');
+        outputEl.className = 'cmd-output';
+        outputEl.textContent = output;
+        bodyEl.appendChild(outputEl);
         div.appendChild(bodyEl);
 
         headerEl.addEventListener('click', () => {
-            const shown = bodyEl.style.display !== 'none';
-            bodyEl.style.display = shown ? 'none' : 'block';
-            const toggle = headerEl.querySelector('.cmd-toggle');
-            if (toggle) { toggle.textContent = shown ? '▶' : '▼'; }
+            div.classList.toggle('expanded');
+            arrow.textContent = div.classList.contains('expanded') ? '▼' : '▶';
         });
+    } else {
+        const badge = document.createElement('span');
+        badge.className = 'cmd-exit';
+        badge.textContent = ok ? '✓ exit 0' : '✗';
+        badge.style.color = ok ? '#4ec94e' : '#f44747';
+        headerEl.appendChild(badge);
     }
 
     messagesEl.insertBefore(div, scrollBtn);

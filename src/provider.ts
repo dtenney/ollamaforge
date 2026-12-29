@@ -1019,8 +1019,20 @@ export class OllamaAgentProvider implements vscode.WebviewViewProvider {
                             // Non-streaming events (streamEnd, agentDone, error, contextWarning, etc.)
                             // also suppressed — the repaint on tab switch reconstructs everything.
                             // Exception: agentDone/error badge the tab so user knows it finished.
-                            if (pm.type === 'agentDone' || pm.type === 'agentError' || pm.type === 'error' || pm.type === 'confirmAction') {
+                            if (pm.type === 'agentDone' || pm.type === 'agentError' || pm.type === 'error') {
                                 post({ type: 'tabBadge', tabId: runTab.id, badge: pm.type === 'agentDone' ? 'done' : 'attention' });
+                            } else if (pm.type === 'confirmAction') {
+                                // Background tab: the confirm card can't be shown so the agent
+                                // would freeze waiting for a response that never arrives.
+                                // Auto-approve so the agent keeps running; badge the tab so the
+                                // user knows work happened when they switch back.
+                                logInfo(`[provider] Background tab auto-approving confirmation: ${(pm as { detail?: string }).detail?.slice(0, 80) ?? ''}`);
+                                runTab.agent?.resolveConfirmation(true);
+                                post({ type: 'tabBadge', tabId: runTab.id, badge: 'attention' });
+                            } else if (pm.type === 'askUser') {
+                                // ask_user on a background tab: badge it and leave the resolver
+                                // pending — the user will see the card when they switch back.
+                                post({ type: 'tabBadge', tabId: runTab.id, badge: 'attention' });
                             }
                         } else {
                             post(m);
