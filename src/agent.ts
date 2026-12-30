@@ -1443,6 +1443,10 @@ export class Agent {
     private _runOutcome: 'done' | 'error' | 'stopped' = 'done';
     /** True when the agent broke the loop via isLegitimateStop — provider uses this to discard stale pendingMessage */
     private _legitimateStopFired: boolean = false;
+    /** Q10a: explicit terminal state for bilateral done signal (DONE/PAUSED/BLOCKED). */
+    private _terminalState: 'DONE' | 'PAUSED' | 'BLOCKED' | null = null;
+    /** Q10a: counter for consecutive turns where model emitted DONE/PAUSED/BLOCKED but agent didn't stop. */
+    private _bilateralDoneCount: number = 0;
     /** Build/test verification gate: true once the gate has fired this run (caps re-verify to 1 pass) */
     private _buildGateFired: boolean = false;
     /** Critic model for the current run (resolved from routing config at run start) */
@@ -1677,6 +1681,8 @@ export class Agent {
         outcome: 'done' | 'error' | 'stopped';
         /** True when the agent broke the loop via isLegitimateStop (said "done" or answered Q&A). Provider uses this to discard stale pendingMessage. */
         legitimateStop: boolean;
+        /** Q10a: explicit terminal state for bilateral done signal. */
+        terminalState: 'DONE' | 'PAUSED' | 'BLOCKED' | null;
     } {
         return {
             turns:         this._runTurnCount,
@@ -1686,6 +1692,7 @@ export class Agent {
             avgLogprob:    this._lastResponseAvgLogprob,
             outcome:       this._runOutcome,
             legitimateStop: this._legitimateStopFired,
+            terminalState: this._terminalState,
         };
     }
 
@@ -2589,6 +2596,8 @@ ${capped}`);
         this._idleTurns = 0;
         this._idleNudgeFired = false;
         this._legitimateStopFired = false;
+        this._terminalState = null;
+        this._bilateralDoneCount = 0;
         this._buildGateFired = false;
         this._confirmTimedOut = false;
         this._currentRunModel = model;
@@ -3648,6 +3657,8 @@ IMPORTANT: This is background context only. If the user has given you a specific
         const _knownToolNames = new Set(TOOL_DEFINITIONS.map(t => (t as { function: { name: string } }).function.name));
         let silentToolRuns = 0; // Consecutive turns with tool calls but no visible output to user
         let _midStreamSpiralAborted = false;
+        // Q10a: bilateral done signal — track whether model emitted DONE/PAUSED/BLOCKED
+        let _bilateralDoneSeen = false;
         let _numPredictOverride: number | undefined; // set to -1 when last turn had a truncated write_file tool call
         // Thinking-model optimizations: qwen3/deepseek-r1/gemma4 have native chain-of-thought.
         // (1) Lower novelty-stall threshold 3→2: each stall cycle on a 27B+ model takes 15-40s,
@@ -3870,6 +3881,17 @@ IMPORTANT: This is background context only. If the user has given you a specific
             // "I have the answer...") followed by "Final Answer:" and a duplicate of the
             // real response. Keep only the text after the last "Final Answer:" marker.
             displayContent = stripModelSelfTalk(displayContent);
+
+            // Q10a: bilateral done signal — detect DONE/PAUSED/BLOCKED in model output
+            const _bilateralMatch = displayContent.match(/\b(DONE|PAUSED|BLOCKED)\b/i);
+            if (_bilateralMatch) {
+                _bilateralDoneSeen = true;
+                this._terminalState = _bilateralMatch[1].toUpperCase() as 'DONE' | 'PAUSED' | 'BLOCKED';
+                this._bilateralDoneCount++;
+                logInfo(`[agent] Bilateral done signal detected: ${this._terminalState} (consecutive=${this._bilateralDoneCount})`);
+            } else {
+                this._bilateralDoneCount = 0;
+            }
 
             // Strip inline <think>...</think> blocks from history content.
             // Qwen3 embeds its chain-of-thought in content rather than the structured thinking field.
@@ -4304,7 +4326,13 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     // Agent wrote/edited a plans/*.md file and is explicitly waiting for the user to
                     // review open questions before proceeding. Without this the loop continues and the
                     // agent starts Phase 1 on its own.
-                    || waitingForPlanReview;
+                    || waitingForPlanReview
+                    // Q10a: bilateral done signal — model explicitly emitted a terminal-state token.
+                    // DONE = task complete (stop). PAUSED/BLOCKED = model is waiting on something
+                    // external (user input, permission, missing resource) — stop and hand back.
+                    // Guarded by _bilateralDoneSeen (set this turn) so a stale token in history
+                    // does not stop an unrelated later turn.
+                    || (_bilateralDoneSeen && this._terminalState !== null);
                 // Reset stall budget when the model gives a real answer — it wasn't stalling,
                 // it was working. Without this, repeated text answers escalate autoRetryCount
                 // until the "stalled N times" threshold fires on a healthy conversation.
