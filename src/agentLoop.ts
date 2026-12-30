@@ -226,6 +226,8 @@ export class StreamFilter {
     private _toolOpenCount = 0;
     private _toolCloseCount = 0;
     private _spiralCheckCounter = 0;
+    private _inThinkBlock = false;
+    private _thinkBuf = '';
     private readonly MAX_LINE_BUF = 400;
     private readonly SPIRAL_CHECK_INTERVAL = 25;
     private readonly SUSPECT_PREFIX_RE = /^(?:[\u2728\u{1F914}\u{1F4AD}\u{1F4DD}\u{1F50D}\u{1F4CB}]|#{1,3}\s*(?:Thought|Think|Analysis|Summary|Reasoning)|Let me know|Happy to help|Feel free to ask|Hope (?:this|that) helps)/iu;
@@ -285,6 +287,15 @@ export class StreamFilter {
         if (this._spiralAborted) { return true; }
         this._spiralBuf += text;
 
+        // Q15-C: Track think-block content separately for spiral detection.
+        // Ollama uses  and  as think block delimiters.
+        if (text.includes('')) { this._inThinkBlock = true; }
+        if (this._inThinkBlock) {
+            this._thinkBuf += text;
+            // Close think block on closing tag
+            if (text.includes('')) { this._inThinkBlock = false; }
+        }
+
         // Track <tool> depth incrementally instead of rescanning the whole buffer.
         if (text.includes('<tool>'))  { this._toolOpenCount  += (text.match(/<tool>/g)  ?? []).length; }
         if (text.includes('</tool>')) { this._toolCloseCount += (text.match(/<\/tool>/g) ?? []).length; }
@@ -313,6 +324,25 @@ export class StreamFilter {
             for (const l of recentLines) { freq[l] = (freq[l] ?? 0) + 1; }
             if (Object.values(freq).some(c => c >= 5)) { this._spiralAborted = true; return true; }
         }
+
+        // Q15-C: Think-block spiral detection — 6-gram repetition check on think content.
+        // If the model is stuck in a thinking loop, abort before it floods context.
+        if (this._thinkBuf.length > 500) {
+            const thinkTail = this._thinkBuf.slice(-800);
+            const words = thinkTail.split(/\s+/).filter(w => w.length > 2);
+            if (words.length >= 30) {
+                const ngramFreq: Record<string, number> = {};
+                for (let i = 0; i <= words.length - 6; i++) {
+                    const gram = words.slice(i, i + 6).join(' ').toLowerCase();
+                    ngramFreq[gram] = (ngramFreq[gram] ?? 0) + 1;
+                }
+                if (Object.values(ngramFreq).some(c => c >= 3)) {
+                    this._spiralAborted = true;
+                    return true;
+                }
+            }
+        }
+
         return false;
     }
 }

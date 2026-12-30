@@ -604,6 +604,22 @@ export function compactHistory(
     const total = summarized.length;
     const scored = summarized.map((msg, i) => ({ msg, i, score: scoreMessage(msg, i, total) }));
 
+    // Q15-B: 40K-token age gate — messages older than 40K tokens from the tail
+    // that are NOT in forcedKeep get score 0 (eligible for eviction regardless of content).
+    const AGE_GATE_TOKENS = 40_000;
+    let cumulativeFromEnd = 0;
+    for (let i = total - 1; i >= 0; i--) {
+        if (i < total - 1) {
+            cumulativeFromEnd += estimateTokens(summarized[i + 1].content) + MESSAGE_OVERHEAD_TOKENS;
+        }
+        if (cumulativeFromEnd > AGE_GATE_TOKENS) {
+            // This message and all older ones are beyond the 40K boundary.
+            // Zero their score unless they're in forcedKeep (computed in Step 3).
+            // We defer the forcedKeep check — mark them now, filter after Step 3.
+            scored[i].score = 0;
+        }
+    }
+
     // Step 3: Preservation invariants — these messages are NEVER dropped,
     // regardless of score or budget (Theme B, Q2).
     const forcedKeep = new Set<number>();
