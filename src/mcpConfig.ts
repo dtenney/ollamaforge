@@ -80,19 +80,12 @@ export function loadMCPConfig(): MCPServerConfig[] {
 }
 
 /**
- * Get default MCP servers (filesystem only)
+ * Get default MCP servers — empty by default.
+ * The agent has native read_file / find_files / search_files / shell_read tools
+ * that cover all filesystem access without requiring an external MCP process.
  */
-function getDefaultMCPServers(workspaceRoot?: string): MCPServerConfig[] {
-    if (!workspaceRoot) return [];
-    
-    return [
-        {
-            name: 'filesystem',
-            command: 'npx',
-            args: ['-y', '@modelcontextprotocol/server-filesystem', workspaceRoot],
-            env: {},
-        },
-    ];
+function getDefaultMCPServers(_workspaceRoot?: string): MCPServerConfig[] {
+    return [];
 }
 
 /**
@@ -119,13 +112,6 @@ export async function createExampleMCPConfig(): Promise<void> {
     const exampleConfig = {
         "_comment": "Ollama Forge MCP server configuration. Enable servers by uncommenting and configuring them. Run 'npm install -g <package>' for any server you enable.",
         servers: [
-            // ── Always-on: local filesystem access ────────────────────────
-            {
-                name: 'filesystem',
-                command: 'npx',
-                args: ['-y', '@modelcontextprotocol/server-filesystem', workspaceRoot],
-                env: {},
-            },
             // ── Date/time awareness ───────────────────────────────────────
             // Gives the agent: current date, time, timezone, date arithmetic.
             // Install: npm install -g @modelcontextprotocol/server-time

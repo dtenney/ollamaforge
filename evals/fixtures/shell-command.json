@@ -1,0 +1,17 @@
+{
+  "name": "shell-command",
+  "tags": ["shell", "run-command"],
+  "model": null,
+  "prompt": "Run a shell command to count how many lines are in src/calc.ts, then report the number.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 8,
+  "expect": {
+    "toolsCalled": ["run_command"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": [],
+    "finalNotContains": [],
+    "maxToolCalls": 15,
+    "noLoopDetected": true
+  }
+}

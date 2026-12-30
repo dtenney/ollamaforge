@@ -1,9 +1,11 @@
 import { getGitDiff, getGitDiffForRange } from './gitContext';
 import { logInfo, logWarn } from './logger';
+import { scanDiff, formatHits } from './patternScanner';
 
 export interface ReviewRequest {
     prompt: string;
     diffSummary: string;
+    preScanFindings: string;
 }
 
 /**
@@ -22,6 +24,12 @@ export async function buildReviewRequest(root: string): Promise<ReviewRequest | 
         return null;
     }
 
+    const hits = scanDiff(result.diff);
+    const preScan = formatHits(hits);
+    if (hits.length > 0) {
+        logInfo(`[codeReview] Pre-scan found ${hits.length} pattern hit(s)`);
+    }
+
     const prompt =
         `Review my uncommitted changes for bugs, inconsistencies, and race conditions. ` +
         `First check project memory for relevant conventions, then for each changed file note:\n` +
@@ -30,12 +38,13 @@ export async function buildReviewRequest(root: string): Promise<ReviewRequest | 
         `- Inconsistencies with surrounding code (naming, error handling style, patterns)\n` +
         `- Security concerns (injection, path traversal, data exposure)\n` +
         `- Missing error handling at boundaries\n\n` +
+        (preScan ? preScan + '\n\n' : '') +
         `Be concise and direct. Group findings by file. If everything looks correct, say so.\n\n` +
         `**Changes** (${result.summary}):\n` +
         `\`\`\`diff\n${result.diff}\n\`\`\``;
 
     logInfo(`[codeReview] Built review prompt — ${result.summary}`);
-    return { prompt, diffSummary: result.summary };
+    return { prompt, diffSummary: result.summary, preScanFindings: preScan };
 }
 
 /**
@@ -48,6 +57,12 @@ export async function buildCommitReviewRequest(
     const result = await getGitDiffForRange(root, commitRange);
     if (!result || result.clean) { return null; }
 
+    const hits = scanDiff(result.diff);
+    const preScan = formatHits(hits);
+    if (hits.length > 0) {
+        logInfo(`[codeReview] Pre-scan found ${hits.length} pattern hit(s)`);
+    }
+
     const prompt =
         `Review these changes (${commitRange}) for bugs, inconsistencies, and race conditions. ` +
         `First check project memory for relevant conventions, then for each file note:\n` +
@@ -56,9 +71,10 @@ export async function buildCommitReviewRequest(
         `- Inconsistencies with surrounding code (naming, error handling style, patterns)\n` +
         `- Security concerns (injection, path traversal, data exposure)\n` +
         `- Missing error handling at boundaries\n\n` +
+        (preScan ? preScan + '\n\n' : '') +
         `Be concise and direct. Group findings by file. If everything looks correct, say so.\n\n` +
         `**Changes** (${result.summary}):\n` +
         `\`\`\`diff\n${result.diff}\n\`\`\``;
 
-    return { prompt, diffSummary: result.summary };
+    return { prompt, diffSummary: result.summary, preScanFindings: preScan };
 }

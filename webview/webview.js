@@ -54,20 +54,8 @@ const contextUsageEl   = /** @type {HTMLSpanElement}   */ (document.getElementBy
 const compactBtnFooter = /** @type {HTMLButtonElement}  */ (document.getElementById('compact-btn-footer'));
 const settingsBtn      = /** @type {HTMLButtonElement}  */ (document.getElementById('settings-btn'));
 
-/** Workspace name indicator — injected into the status bar so the user always knows
- *  which project the agent is pointed at. Created lazily on first call. */
-function setWorkspaceName(name) {
-    let el = document.getElementById('workspace-name');
-    if (!el) {
-        el = document.createElement('span');
-        el.id = 'workspace-name';
-        el.style.cssText = 'font-size:10px;opacity:0.55;margin-left:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:120px;vertical-align:middle;';
-        // Insert after statusText in the status bar
-        statusText?.parentElement?.insertBefore(el, statusText.nextSibling);
-    }
-    el.textContent = name ? `📁 ${name}` : '';
-    el.title = name ? `Workspace: ${name}` : '';
-}
+/** Workspace name indicator — hidden; kept as no-op to avoid breaking callers. */
+function setWorkspaceName(_name) {}
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
@@ -1313,12 +1301,9 @@ function showResumeBanner(summary) {
         });
         div.appendChild(btn);
     }
-    const firstMsg = messagesEl.querySelector('.message');
-    if (firstMsg) {
-        messagesEl.insertBefore(div, firstMsg);
-    } else {
-        messagesEl.appendChild(div);
-    }
+    // Insert at the top of the messages container.
+    // insertAdjacentElement('afterbegin') always works regardless of child state.
+    messagesEl.insertAdjacentElement('afterbegin', div);
 }
 
 /**
@@ -2158,48 +2143,23 @@ function addCommandBlock(id, cmd) {
     const div = document.createElement('div');
     div.className = 'cmd-block';
     div.id = `cmd-${id}`;
-    // Determine label: show "Shell" as the type, with the command as the detail
     const isSsh = /^\s*(ssh|scp|sftp)\s/i.test(cmd);
     const label = isSsh ? 'Shell (SSH)' : 'Shell';
-    // Truncate the command for display — full command shown in title tooltip
     const cmdDisplay = cmd.length > 80 ? cmd.slice(0, 77) + '…' : cmd;
     div.innerHTML =
         `<div class="cmd-header" title="${escHtml(cmd)}">` +
             `<span class="cmd-icon">⚡</span>` +
             `<span class="cmd-type">${escHtml(label)}</span>` +
             `<span class="cmd-label">${escHtml(cmdDisplay)}</span>` +
-            `<span class="cmd-toggle" style="margin-left:auto;font-size:0.75em;opacity:0.4;flex-shrink:0;display:none">▶</span>` +
             `<div class="dots"><span></span><span></span><span></span></div>` +
         `</div>` +
-        `<div class="cmd-output" style="display:none"></div>`;
+        `<div class="cmd-body"><div class="cmd-output"></div></div>`;
 
-    // If a tool-card for this same ID exists (from the toolCall event), replace it
-    // in-place so the shell block appears at the right position in the chat.
     const existingCard = document.getElementById(`tool-${id}`);
     if (existingCard) {
         existingCard.replaceWith(div);
     } else {
         messagesEl.insertBefore(div, scrollBtn);
-    }
-
-    // Store references on the element so finalizeCommandBlock can access them.
-    const header = div.querySelector('.cmd-header');
-    const output = div.querySelector('.cmd-output');
-    if (header && output) {
-        header.style.cursor = 'pointer';
-        // Store toggle function on the block so finalizeCommandBlock reuses it.
-        div._toggleOutput = () => {
-            const isHidden = output.style.display === 'none';
-            output.style.display = isHidden ? 'block' : 'none';
-            div.dataset.userCollapsed = isHidden ? '' : '1';
-            // Update arrow if present
-            const arrow = header.querySelector('.cmd-toggle');
-            if (arrow) { arrow.textContent = isHidden ? '▼' : '▶'; }
-            // Update preview if present
-            const preview = div.querySelector('.cmd-preview');
-            if (preview) { preview.style.display = isHidden ? 'none' : ''; }
-        };
-        header.onclick = () => div._toggleOutput && div._toggleOutput();
     }
     scrollBottom();
 }
@@ -2215,16 +2175,10 @@ function appendCommandChunk(id, text, stream) {
     const output = block.querySelector('.cmd-output');
     if (!output) { return; }
     const span = document.createElement('span');
-    if (stream === 'stderr') {
-        span.className = 'stderr';
-    }
+    if (stream === 'stderr') { span.className = 'stderr'; }
     span.textContent = text;
     output.appendChild(span);
-    // Auto-expand while the command is running so live output is visible.
-    // Mark as user-collapsed if they click the header during streaming — respect that.
-    if (!block.dataset.userCollapsed) {
-        output.style.display = 'block';
-    }
+    // Keep collapsed during streaming — user can click to watch live output
     output.scrollTop = output.scrollHeight;
     scrollBottom();
 }
@@ -2244,88 +2198,40 @@ function finalizeCommandBlock(id, exitCode) {
     const output = block.querySelector('.cmd-output');
     const hasOutput = output && output.textContent.trim().length > 0;
 
-    // Add exit badge, toggle arrow, and line count to header, then wire the click.
-    // Strategy: append new children directly to the existing header element (no clone),
-    // then replace block._toggleOutput so the already-wired click delegate picks it up.
-    // The click delegate in addCommandBlock calls div._toggleOutput(), so we just need
-    // to update that reference — no need to re-wire listeners or clone the header.
-    if (header) {
-        // Remove the streaming dots now that the command has finished.
-        // (already removed above, but guard in case querySelector missed it)
+    if (header && hasOutput) {
+        const lines = output.textContent.split('\n').filter(l => l.trim()).length;
 
-        // Get the arrow element added by addCommandBlock (always present now).
-        // Badge and lineHint are inserted BEFORE the arrow so layout is:
-        //   icon | type | label [flex-grow] | badge | lineHint | ▶
-        const existingArrow = header.querySelector('.cmd-toggle');
-
+        // Add exit badge and line count
         const badge = document.createElement('span');
         badge.className = 'cmd-exit';
-        badge.textContent = ok ? `✓ exit 0` : `✗ exit ${exitCode}`;
+        badge.textContent = `${ok ? '✓ exit 0' : `✗ exit ${exitCode}`}  ${lines} line${lines !== 1 ? 's' : ''}`;
         badge.style.color = ok ? '#4ec94e' : '#f44747';
-        if (existingArrow) { header.insertBefore(badge, existingArrow); }
-        else { header.appendChild(badge); }
+        header.appendChild(badge);
 
-        if (hasOutput && output) {
-            const lines = output.textContent.split('\n').filter(l => l.trim()).length;
+        // Add toggle arrow
+        const arrow = document.createElement('span');
+        arrow.className = 'cmd-toggle';
+        header.appendChild(arrow);
 
-            // Reuse the arrow span that was injected in addCommandBlock's innerHTML.
-            let toggleArrow = existingArrow;
-            if (!toggleArrow) {
-                toggleArrow = document.createElement('span');
-                toggleArrow.className = 'cmd-toggle';
-                header.appendChild(toggleArrow);
-            }
-            toggleArrow.style.cssText = 'margin-left:auto;font-size:0.75em;opacity:0.6;flex-shrink:0';
+        // Always collapse on finish — user clicks to expand
+        block.classList.remove('expanded');
+        arrow.textContent = '▶';
 
-            const lineHint = document.createElement('span');
-            lineHint.className = 'cmd-exit';
-            lineHint.textContent = `${lines} line${lines !== 1 ? 's' : ''}`;
-            lineHint.style.opacity = '0.4';
-
-            // Insert lineHint before arrow so arrow stays last.
-            header.insertBefore(lineHint, toggleArrow);
-            header.style.cursor = 'pointer';
-
-            // On success: collapse output. On failure: leave expanded. Respect manual toggle.
-            if (!block.dataset.userCollapsed) {
-                output.style.display = ok ? 'none' : 'block';
-            }
-            toggleArrow.textContent = output.style.display === 'none' ? '▶' : '▼';
-
-            // Preview strip (first line, shown when collapsed, success only).
-            var preview = null;
-            if (ok) {
-                const firstLine = output.textContent.split('\n').find(l => l.trim()) ?? '';
-                if (firstLine.trim()) {
-                    preview = document.createElement('div');
-                    preview.className = 'cmd-preview';
-                    preview.textContent = firstLine.trim();
-                    preview.title = 'Click to expand full output';
-                    preview.style.display = output.style.display === 'none' ? '' : 'none';
-                    block.insertBefore(preview, output);
-                }
-            }
-
-            // Update block._toggleOutput in-place AND replace the header's onclick
-            // so the arrow is guaranteed to work regardless of prior listener state.
-            block._toggleOutput = () => {
-                const hidden = output.style.display === 'none';
-                output.style.display = hidden ? 'block' : 'none';
-                toggleArrow.textContent = hidden ? '▼' : '▶';
-                block.dataset.userCollapsed = hidden ? '' : '1';
-                if (preview) { preview.style.display = hidden ? 'none' : ''; }
-            };
-            // Use onclick (IDL property) to replace any prior listener — safe because
-            // it overwrites the existing handler rather than stacking a second one.
-            header.onclick = block._toggleOutput;
-            // Also wire preview click directly (it's not covered by the header delegate).
-            if (preview) { preview.addEventListener('click', block._toggleOutput); }
-        } else {
-            // No output — hide the toggle arrow (nothing to expand) and remove pointer cursor.
-            if (existingArrow) { existingArrow.style.display = 'none'; }
-            if (header) { header.style.cursor = 'default'; }
-        } // end if (hasOutput && output)
-    } // end if (header)
+        // Wire toggle — same pattern as tool cards
+        header.classList.add('clickable');
+        header.addEventListener('click', () => {
+            block.classList.toggle('expanded');
+            block.dataset.userCollapsed = block.classList.contains('expanded') ? '' : '1';
+            arrow.textContent = block.classList.contains('expanded') ? '▼' : '▶';
+        });
+    } else if (header) {
+        // No output — just show exit badge, no toggle
+        const badge = document.createElement('span');
+        badge.className = 'cmd-exit';
+        badge.textContent = ok ? '✓ exit 0' : `✗ exit ${exitCode}`;
+        badge.style.color = ok ? '#4ec94e' : '#f44747';
+        header.appendChild(badge);
+    }
 
     scrollBottom();
 }
@@ -2501,6 +2407,11 @@ function addAskCard(id, question, options, allowFreeText) {
         div.querySelector('.ask-actions').innerHTML = `<span class="confirm-resolved">→ ${escHtml(choice)}</span>`;
         const free = div.querySelector('.ask-free'); if (free) free.remove();
         vscode.postMessage({ command: 'resolveChoice', choice });
+        // Shrink the card to a compact answered strip, then remove it from the DOM
+        // so it doesn't take up space in the chat history.
+        div.style.transition = 'opacity 0.3s ease';
+        div.style.opacity = '0';
+        setTimeout(() => { div.remove(); }, 350);
     }
     div.querySelectorAll('.ask-opt').forEach(btn => btn.addEventListener('click', () => resolve(btn.dataset.opt)));
     const free = div.querySelector('.ask-free');
@@ -2746,7 +2657,31 @@ function sendMessage() {
     const text = promptEl.value.trim();
     if (!text || streaming) { return; }
 
-    // Auto-deny any open confirmation cards so the new message proceeds unblocked.
+    // Check if a pending ask_user card exists — if so, the typed text is the answer.
+    const pendingAskCard = document.querySelector('.confirm-card.ask-card:not(.accepted):not(.rejected)');
+    if (pendingAskCard) {
+        // Resolve the ask_user with the typed text; the existing agent loop continues.
+        // Do NOT start a new agent run — the loop is still active waiting for this answer.
+        const choiceId = pendingAskCard.id?.replace(/^ask-/, '');
+        if (choiceId) {
+            vscode.postMessage({ command: 'resolveChoice', choice: text });
+        }
+        pendingAskCard.classList.add('accepted');
+        const actions = pendingAskCard.querySelector('.ask-actions') || pendingAskCard.querySelector('.confirm-actions');
+        if (actions) { actions.innerHTML = `<span class="confirm-resolved">→ ${text.slice(0, 80)}</span>`; }
+        pendingAskCard.style.transition = 'opacity 0.3s ease';
+        pendingAskCard.style.opacity = '0';
+        setTimeout(() => { pendingAskCard.remove(); }, 350);
+        // Show the user's answer as a chat bubble and clear input — but don't send a new message.
+        pushInputHistory(text);
+        addUserMessage(text);
+        promptEl.value = '';
+        autoResize();
+        hideMentionDropdown();
+        return;
+    }
+
+    // Auto-deny any other open confirmation (tool allow/deny) cards.
     document.querySelectorAll('.confirm-card:not(.accepted):not(.rejected)').forEach(card => {
         const confirmId = card.id?.replace(/^confirm-/, '');
         if (confirmId) {
@@ -3948,6 +3883,7 @@ const msgHandlers = {
     },
 
     contextStats: (msg) => {
+        updateContextUsage(msg.percentage ?? 0, msg.usedTokens ?? 0, msg.totalTokens ?? 0);
         updateTokenIndicator();
     },
 
@@ -4166,40 +4102,62 @@ function addStoredAssistantMessage(content, timestamp) {
 function addStoredToolCall(content) {
     hideWelcome();
     const lines = content.split('\n');
-    const header = lines[0] || '';
+    const headerLine = lines[0] || '';
     const output = lines.slice(1).join('\n').trim();
-    const ok = header.startsWith('✓');
-    const icon = ok ? '✓' : '✗';
-    const cmdMatch = header.match(/`([^`]+)`/);
-    const cmdText = cmdMatch ? cmdMatch[1] : header.replace(/^[✓✗]\s*/, '');
+    const ok = headerLine.startsWith('✓');
+    const cmdMatch = headerLine.match(/`([^`]+)`/);
+    const cmdText = cmdMatch ? cmdMatch[1] : headerLine.replace(/^[✓✗]\s*/, '');
+
+    const isSsh = /^\s*(ssh|scp|sftp)\s/i.test(cmdText);
+    const label = isSsh ? 'Shell (SSH)' : 'Shell';
+    const cmdDisplay = cmdText.length > 80 ? cmdText.slice(0, 77) + '…' : cmdText;
 
     const div = document.createElement('div');
-    div.className = 'cmd-block stored-tool-call';
+    // Collapsed by default — same as finalized live blocks
+    div.className = 'cmd-block stored-tool-call' + (ok ? ' success' : ' error');
     div.style.opacity = '0.85';
 
     const headerEl = document.createElement('div');
-    headerEl.className = 'cmd-header';
-    headerEl.style.cursor = output ? 'pointer' : 'default';
+    headerEl.className = 'cmd-header' + (output ? ' clickable' : '');
+    headerEl.title = cmdText;
     headerEl.innerHTML =
-        `<span class="cmd-status ${ok ? 'cmd-ok' : 'cmd-err'}">${icon}</span>` +
-        `<span class="cmd-name">${escHtml(cmdText)}</span>` +
-        (output ? `<span class="cmd-toggle" style="margin-left:auto;font-size:0.75em;opacity:0.6">▶</span>` : '');
-
+        `<span class="cmd-icon">⚡</span>` +
+        `<span class="cmd-type">${escHtml(label)}</span>` +
+        `<span class="cmd-label">${escHtml(cmdDisplay)}</span>`;
     div.appendChild(headerEl);
 
     if (output) {
-        const bodyEl = document.createElement('pre');
-        bodyEl.className = 'cmd-output';
-        bodyEl.style.display = 'none';
-        bodyEl.textContent = output;
+        const outputLines = output.split('\n').filter(l => l.trim()).length;
+
+        const badge = document.createElement('span');
+        badge.className = 'cmd-exit';
+        badge.textContent = `${ok ? '✓ exit 0' : '✗'}  ${outputLines} line${outputLines !== 1 ? 's' : ''}`;
+        badge.style.color = ok ? '#4ec94e' : '#f44747';
+        headerEl.appendChild(badge);
+
+        const arrow = document.createElement('span');
+        arrow.className = 'cmd-toggle';
+        arrow.textContent = '▶';
+        headerEl.appendChild(arrow);
+
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'cmd-body';
+        const outputEl = document.createElement('div');
+        outputEl.className = 'cmd-output';
+        outputEl.textContent = output;
+        bodyEl.appendChild(outputEl);
         div.appendChild(bodyEl);
 
         headerEl.addEventListener('click', () => {
-            const shown = bodyEl.style.display !== 'none';
-            bodyEl.style.display = shown ? 'none' : 'block';
-            const toggle = headerEl.querySelector('.cmd-toggle');
-            if (toggle) { toggle.textContent = shown ? '▶' : '▼'; }
+            div.classList.toggle('expanded');
+            arrow.textContent = div.classList.contains('expanded') ? '▼' : '▶';
         });
+    } else {
+        const badge = document.createElement('span');
+        badge.className = 'cmd-exit';
+        badge.textContent = ok ? '✓ exit 0' : '✗';
+        badge.style.color = ok ? '#4ec94e' : '#f44747';
+        headerEl.appendChild(badge);
     }
 
     messagesEl.insertBefore(div, scrollBtn);

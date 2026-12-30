@@ -1,0 +1,17 @@
+{
+  "name": "new-file-create",
+  "tags": ["write", "create"],
+  "model": null,
+  "prompt": "Create a new file src/utils.ts that exports a function `clamp(n: number, lo: number, hi: number): number` which clamps n between lo and hi.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 8,
+  "expect": {
+    "toolsCalled": ["write_file"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": ["clamp"],
+    "finalNotContains": [],
+    "maxToolCalls": 15,
+    "noLoopDetected": true
+  }
+}

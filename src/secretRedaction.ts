@@ -39,6 +39,20 @@ const SECRET_PATTERNS: { re: RegExp; marker: string }[] = [
     { re: /\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}/g, marker: '[REDACTED:JWT]' },
     // OpenAI-style keys
     { re: /\bsk-[A-Za-z0-9]{20,}\b/g, marker: '[REDACTED:OPENAI_KEY]' },
+    // npm tokens (.npmrc: //registry.npmjs.org/:_authToken=npm_...)
+    { re: /_authToken\s*=\s*[A-Za-z0-9_\-]{16,}/g, marker: '_authToken=[REDACTED:NPM_TOKEN]' },
+    // npm _password / _auth basic creds in .npmrc
+    { re: /(_password|_auth)\s*=\s*\S{8,}/g, marker: '$1=[REDACTED:NPM_CRED]' },
+    // SSH private key material (OPENSSH PRIVATE KEY header)
+    { re: /-----BEGIN OPENSSH PRIVATE KEY-----[\s\S]*?-----END OPENSSH PRIVATE KEY-----/g, marker: '[REDACTED:SSH_KEY]' },
+    // Git credential store lines (https://user:pass@host)
+    { re: /\bhttps?:\/\/[^:\s/]+:[^@\s]+@/gi, marker: '[REDACTED:URL_CRED]://' },
+    // AWS session token (base64 blob after aws_session_token label)
+    { re: /\baws_session_token\s*[=:]\s*['"]?[A-Za-z0-9+/=]{40,}['"]?/gi, marker: '[REDACTED:AWS_SESSION]' },
+    // Docker registry auth (base64 user:pass in config.json style)
+    { re: /"auth"\s*:\s*"[A-Za-z0-9+/=]{16,}"/g, marker: '"auth": "[REDACTED:DOCKER_AUTH]"' },
+    // Generic env-style secret assignment (KEY=value where KEY names a secret)
+    { re: /\b[A-Z0-9_]*(?:SECRET|CREDENTIAL|PRIVATE)[A-Z0-9_]*\s*=\s*['"]?[^\s'"]{8,}['"]?/g, marker: '[REDACTED:ENV_SECRET]' },
     // High-entropy opaque tokens (40+ chars, mixed case+digits) — mirrors logger.ts
     { re: /\b(?=[A-Za-z0-9+/]{40,}={0,2}\b)(?=[^=]*[0-9])(?=[^=]*[A-Za-z])[A-Za-z0-9+/]{40,}={0,2}\b/g, marker: '[REDACTED:TOKEN]' },
 ];

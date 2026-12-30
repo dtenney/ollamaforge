@@ -1,0 +1,17 @@
+{
+  "name": "read-then-answer",
+  "tags": ["read", "question"],
+  "model": null,
+  "prompt": "Read src/config.ts and tell me what constants it defines.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 6,
+  "expect": {
+    "toolsCalled": ["read_file"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": ["MAX_RETRIES"],
+    "finalNotContains": [],
+    "maxToolCalls": 10,
+    "noLoopDetected": true
+  }
+}

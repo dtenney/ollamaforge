@@ -1,0 +1,17 @@
+{
+  "name": "done-contract",
+  "tags": ["done-gate", "verification"],
+  "model": null,
+  "prompt": "Add a function `triple(n: number): number` to src/calc.ts. Do not declare the task complete until you have verified the file compiles and the function exists.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 20,
+  "expect": {
+    "toolsCalled": ["read_file"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": ["triple"],
+    "finalNotContains": [],
+    "maxToolCalls": 20,
+    "noLoopDetected": true
+  }
+}

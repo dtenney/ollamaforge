@@ -52,6 +52,11 @@ const MODEL_CONTEXT_LIMITS: Record<string, number> = {
     'qwen3.8:27b-49k': 49152,
     'qwen3.8:27b-64k': 65536,
     'qwen3.8:27b-128k': 131072,
+
+    // Qwen4 models (native 1M context window)
+    'qwen4': 1048576,
+    'qwen4:35b-a3b': 1048576,
+    'qwen4:35b-a3b-q4_K_M': 1048576,
     
     // Phi models
     'phi': 2048,
@@ -508,6 +513,62 @@ function summarizeToolOutput(msg: OllamaMessage): OllamaMessage {
 }
 
 /**
+ * Theme B (Q2): structured fact extraction for dropped tool outputs.
+ *
+ * When compaction drops a tool-result message, the raw blob is lost. This
+ * function produces a compact, deterministic fact line per tool-output shape:
+ *   - read_file   → path + line count + first 3 lines
+ *   - run_command → exit code + last 5 lines
+ *   - search      → match count + first 3 paths
+ *   - edit        → path + success/failure
+ *
+ * Pattern-based and best-effort: returns null when the content doesn't match
+ * a known tool-output shape (e.g. plain prose), so callers can safely filter.
+ */
+export function extractToolOutputFacts(msg: OllamaMessage): string | null {
+    const content = msg.content ?? '';
+    if (!content.trim()) { return null; }
+    const lines = content.split('\n');
+
+    // run_command output: exit-code marker present
+    const exitMatch = content.match(/exit(?:ed)?(?: with)?(?: code| status)?[:\s=]+(-?\d+)/i);
+    if (exitMatch) {
+        const tail = lines.slice(-5).map(l => l.trim()).filter(Boolean).join(' | ').slice(0, 300);
+        return `[fact: command exit=${exitMatch[1]}; tail: ${tail}]`;
+    }
+
+    // read_file output: "path (N lines)" header or path + line-numbered body
+    const readMatch = content.match(/([\w./\\-]+\.[A-Za-z0-9]{1,6})\s*\((\d+)\s+lines?\)/i);
+    if (readMatch) {
+        const head = lines.slice(0, 3).map(l => l.trim()).filter(Boolean).join(' ').slice(0, 200);
+        return `[fact: read ${readMatch[1]} (${readMatch[2]} lines); head: ${head}]`;
+    }
+
+    // search output: "N matches" + file:line references
+    const matchCount = content.match(/(\d+)\s+matches?/i);
+    if (matchCount) {
+        const pathRe = /([\w./\\-]+\.[A-Za-z0-9]{1,6}):\d+/g;
+        const paths: string[] = [];
+        let m: RegExpExecArray | null;
+        while ((m = pathRe.exec(content)) && paths.length < 3) {
+            if (!paths.includes(m[1])) { paths.push(m[1]); }
+        }
+        return `[fact: search found ${matchCount[1]} matches; paths: ${paths.join(', ') || 'none'}]`;
+    }
+
+    // edit/write confirmation: short message naming a file path
+    if (content.length < 500 && /edit|wrote|updated|created|written/i.test(content)) {
+        const pathMatch = content.match(/([\w./\\-]+\.[A-Za-z0-9]{1,6})/);
+        if (pathMatch) {
+            const ok = /success|done|complete|wrote|updated|created/i.test(content) && !/fail|error|denied/i.test(content);
+            return `[fact: ${ok ? 'wrote' : 'edit attempted'} ${pathMatch[1]}]`;
+        }
+    }
+
+    return null;
+}
+
+/**
  * Compact conversation history by scoring messages and dropping the lowest-value
  * middle messages first, while always preserving the most recent turns and any
  * decision/fact markers. Long tool outputs are summarized in place.
@@ -520,7 +581,8 @@ export function compactHistory(
     targetPercentage: number,
     modelLimit: number,
     systemPromptTokens: number,
-    memoryTokens: number
+    memoryTokens: number,
+    activelyEditedPaths: Set<string> = new Set()
 ): CompactResult {
     if (history.length === 0) {
         return { kept: [], dropped: [] };
@@ -542,11 +604,62 @@ export function compactHistory(
     const total = summarized.length;
     const scored = summarized.map((msg, i) => ({ msg, i, score: scoreMessage(msg, i, total) }));
 
-    // Step 3: Greedily keep highest-score messages until we hit the token budget.
+    // Q15-B: 40K-token age gate — messages older than 40K tokens from the tail
+    // that are NOT in forcedKeep get score 0 (eligible for eviction regardless of content).
+    const AGE_GATE_TOKENS = 40_000;
+    let cumulativeFromEnd = 0;
+    for (let i = total - 1; i >= 0; i--) {
+        if (i < total - 1) {
+            cumulativeFromEnd += estimateTokens(summarized[i + 1].content) + MESSAGE_OVERHEAD_TOKENS;
+        }
+        if (cumulativeFromEnd > AGE_GATE_TOKENS) {
+            // This message and all older ones are beyond the 40K boundary.
+            // Zero their score unless they're in forcedKeep (computed in Step 3).
+            // We defer the forcedKeep check — mark them now, filter after Step 3.
+            scored[i].score = 0;
+        }
+    }
+
+    // Step 3: Preservation invariants — these messages are NEVER dropped,
+    // regardless of score or budget (Theme B, Q2).
+    const forcedKeep = new Set<number>();
+    const HARD_CONSTRAINT_RE = /never|always|don't|must|required/i;
+    const PLAN_FILE_RE = /plans\/[\w-]+\.md/i;
+
+    // (a) Last 3 user turns — the model must not lose the user's own words.
+    let userKept = 0;
+    for (let i = total - 1; i >= 0 && userKept < 3; i--) {
+        if (summarized[i].role === 'user') { forcedKeep.add(i); userKept++; }
+    }
+    // (b) Last edit-making assistant message — preserves the final action taken.
+    for (let i = total - 1; i >= 0; i--) {
+        const m = summarized[i];
+        if (m.role === 'assistant' && /edit_file|write_file|edit_file_at_line|refactor_multi_file/i.test(m.content)) {
+            forcedKeep.add(i);
+            break;
+        }
+    }
+    // (c) Hard-constraint messages + plan-file references + tool results
+    //     referencing actively-edited paths.
+    for (let i = 0; i < total; i++) {
+        const m = summarized[i];
+        if (HARD_CONSTRAINT_RE.test(m.content) && m.role !== 'tool') { forcedKeep.add(i); continue; }
+        if (PLAN_FILE_RE.test(m.content)) { forcedKeep.add(i); continue; }
+        if (m.role === 'tool' && activelyEditedPaths.size > 0) {
+            for (const p of activelyEditedPaths) {
+                if (m.content.includes(p)) { forcedKeep.add(i); break; }
+            }
+        }
+    }
+
+    // Step 4: Greedily keep highest-score messages until we hit the token budget.
     // Always keep the most recent message (the live turn) regardless of score.
-    const keptIdx = new Set<number>();
+    const keptIdx = new Set<number>(forcedKeep);
     keptIdx.add(total - 1);
-    let currentTokens = estimateTokens(summarized[total - 1].content) + MESSAGE_OVERHEAD_TOKENS;
+    let currentTokens = 0;
+    for (const i of keptIdx) {
+        currentTokens += estimateTokens(summarized[i].content) + MESSAGE_OVERHEAD_TOKENS;
+    }
 
     // Sort by score descending, ties broken by recency (newer first)
     const order = [...scored].sort((a, b) => b.score - a.score || b.i - a.i);

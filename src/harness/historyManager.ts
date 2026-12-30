@@ -9,7 +9,7 @@
  * without a full Agent instance.
  */
 
-import { compactHistory } from '../contextCalculator';
+import { compactHistory, extractToolOutputFacts } from '../contextCalculator';
 import { streamChatRequest } from '../ollamaClient';
 import { getConfig } from '../config';
 import { logInfo, logWarn } from '../logger';
@@ -106,6 +106,9 @@ export class HistoryManager {
         const summary = this.buildCompactSummary(messages.length - kept.length);
         kept.push({ role: 'system', content: summary });
 
+        // Theme B (Q2): verify preservation invariants survived compaction
+        this.probeCompactionAmnesia(messages, kept);
+
         return kept;
     }
 
@@ -123,6 +126,13 @@ export class HistoryManager {
             .map(m => `${m.role}: ${m.content.slice(0, 500)}`)
             .join('\n');
 
+        // Theme B (Q2): structured fact extraction for dropped tool outputs.
+        // Pattern-based, deterministic — no LLM round-trip needed.
+        const toolFacts: string[] = [];
+        for (const m of autoDropped) {
+            const fact = extractToolOutputFacts(m);
+            if (fact) { toolFacts.push(fact); }
+        }
         const currentModel = d.currentModel || getConfig().model;
         const taskMsgSnap = d.currentTaskMessage;
 
@@ -157,8 +167,9 @@ export class HistoryManager {
 
                 const memoryEntry = [
                     `[Auto-compact] Session context saved at ${new Date().toISOString()}`,
-                    d.currentTaskMessage ? `Task: ${d.currentTaskMessage}` : '',
+                    taskMsgSnap ? `Task: ${taskMsgSnap}` : '',
                     rawSummary ? `Summary: ${rawSummary}` : '',
+                    toolFacts.length > 0 ? `Tool facts:\n${toolFacts.join('\n')}` : '',
                     d.toolCounters.total > 0
                         ? `Tools: ${d.toolCounters.read} reads, ${d.toolCounters.edit} edits, ${d.toolCounters.shell} shell, ${d.toolCounters.other} other (${d.toolCounters.total} total)`
                         : '',
@@ -181,6 +192,26 @@ export class HistoryManager {
      */
     private buildCompactSummary(messagesRemoved: number): string {
         return `[CONTEXT COMPACTED] ${messagesRemoved} earlier messages were removed to stay within the context window. The WIP snapshot above captures the current state. If you need details from the removed messages, use memory_search to retrieve them.`;
+    }
+
+    /**
+     * Compaction amnesia probe (Theme B, Q2): after a compaction pass, verify
+     * the kept history still contains the preservation invariants — at least
+     * one user turn, and any hard-constraint user messages that existed before
+     * compaction. Logs a warning (never throws) if an invariant was lost.
+     */
+    private probeCompactionAmnesia(before: OllamaMessage[], after: OllamaMessage[]): void {
+        const HARD_CONSTRAINT_RE = /never|always|don't|must|required/i;
+        const beforeUser = before.filter(m => m.role === 'user');
+        const afterUser = after.filter(m => m.role === 'user');
+        if (beforeUser.length > 0 && afterUser.length === 0) {
+            logWarn('[context] Amnesia probe: compaction dropped ALL user turns');
+        }
+        const beforeConstraints = before.filter(m => m.role !== 'tool' && HARD_CONSTRAINT_RE.test(m.content)).length;
+        const afterConstraints = after.filter(m => m.role !== 'tool' && HARD_CONSTRAINT_RE.test(m.content)).length;
+        if (beforeConstraints > 0 && afterConstraints === 0) {
+            logWarn(`[context] Amnesia probe: compaction dropped all ${beforeConstraints} hard-constraint messages`);
+        }
     }
 
     /**

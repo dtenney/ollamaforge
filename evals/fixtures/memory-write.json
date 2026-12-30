@@ -1,0 +1,17 @@
+{
+  "name": "memory-write",
+  "tags": ["memory", "write"],
+  "model": null,
+  "prompt": "Save to memory that the database port is 5432.",
+  "workspace": null,
+  "maxTurns": 6,
+  "expect": {
+    "toolsCalled": ["memory_tier_write"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": [],
+    "finalNotContains": [],
+    "maxToolCalls": 10,
+    "noLoopDetected": true
+  }
+}

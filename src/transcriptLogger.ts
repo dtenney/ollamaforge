@@ -53,6 +53,16 @@ export interface TranscriptEntry {
     tool_calls?: unknown[];
     avg_logprob?: number | null;
     duration_ms?: number;
+    /** Per-request perf stats (wall, TTFT, tok/s) — stolen from LLM_Harness diagnostics. */
+    perf?: {
+        wallSeconds: number;
+        timeToFirstToken: number | null;
+        loadSeconds: number;
+        promptTokPerSec: number | null;
+        outputTokPerSec: number | null;
+        promptTokens: number | null;
+        outputTokens: number | null;
+    };
     status?: 'ok' | 'guard' | 'error';
     error?: string;
 }

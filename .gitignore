@@ -12,3 +12,6 @@ __pycache__/
 
 # Internal working docs — not for public
 plans/
+
+# eval harness scratch workspaces
+evals/workspaces/

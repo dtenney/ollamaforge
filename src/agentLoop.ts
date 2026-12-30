@@ -226,6 +226,8 @@ export class StreamFilter {
     private _toolOpenCount = 0;
     private _toolCloseCount = 0;
     private _spiralCheckCounter = 0;
+    private _inThinkBlock = false;
+    private _thinkBuf = '';
     private readonly MAX_LINE_BUF = 400;
     private readonly SPIRAL_CHECK_INTERVAL = 25;
     private readonly SUSPECT_PREFIX_RE = /^(?:[\u2728\u{1F914}\u{1F4AD}\u{1F4DD}\u{1F50D}\u{1F4CB}]|#{1,3}\s*(?:Thought|Think|Analysis|Summary|Reasoning)|Let me know|Happy to help|Feel free to ask|Hope (?:this|that) helps)/iu;
@@ -285,6 +287,15 @@ export class StreamFilter {
         if (this._spiralAborted) { return true; }
         this._spiralBuf += text;
 
+        // Q15-C: Track think-block content separately for spiral detection.
+        // Ollama uses  and  as think block delimiters.
+        if (text.includes('')) { this._inThinkBlock = true; }
+        if (this._inThinkBlock) {
+            this._thinkBuf += text;
+            // Close think block on closing tag
+            if (text.includes('')) { this._inThinkBlock = false; }
+        }
+
         // Track <tool> depth incrementally instead of rescanning the whole buffer.
         if (text.includes('<tool>'))  { this._toolOpenCount  += (text.match(/<tool>/g)  ?? []).length; }
         if (text.includes('</tool>')) { this._toolCloseCount += (text.match(/<\/tool>/g) ?? []).length; }
@@ -313,6 +324,27 @@ export class StreamFilter {
             for (const l of recentLines) { freq[l] = (freq[l] ?? 0) + 1; }
             if (Object.values(freq).some(c => c >= 5)) { this._spiralAborted = true; return true; }
         }
+
+        // Q15-C: Think-block spiral detection — 6-gram repetition check on think content.
+        // If the model is stuck in a thinking loop, abort before it floods context.
+        // Only check when we're actually inside a think block (between  and  tags).
+        if (this._inThinkBlock && this._thinkBuf.length > 500) {
+            const thinkTail = this._thinkBuf.slice(-800);
+            const words = thinkTail.split(/\s+/).filter(w => w.length > 2);
+            if (words.length >= 30) {
+                const ngramFreq: Record<string, number> = {};
+                for (let i = 0; i <= words.length - 6; i++) {
+                    const gram = words.slice(i, i + 6).join(' ').toLowerCase();
+                    ngramFreq[gram] = (ngramFreq[gram] ?? 0) + 1;
+                }
+                // Require 5+ repetitions of the same 6-gram (matches line-based threshold)
+                if (Object.values(ngramFreq).some(c => c >= 5)) {
+                    this._spiralAborted = true;
+                    return true;
+                }
+            }
+        }
+
         return false;
     }
 }
@@ -360,6 +392,25 @@ export function repairCollapsedArgs(
     }
     if (typeof args.offset === 'string' && /^\d+$/.test(args.offset)) { args = { ...args, offset: parseInt(args.offset, 10) }; }
     if (typeof args.limit === 'string' && /^\d+$/.test(args.limit)) { args = { ...args, limit: parseInt(args.limit, 10) }; }
+
+    // Nested-object repair: if a single string value contains multiple JSON
+    // key-value pairs (e.g. model emitted {"args": "{\"path\": ..., \"limit\": 50}"}),
+    // parse the embedded JSON and merge it into the top-level args.
+    for (const [key, val] of Object.entries(args)) {
+        if (typeof val !== 'string') { continue; }
+        const trimmed = val.trim();
+        if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) { continue; }
+        // Only attempt if the string looks like it contains multiple JSON fields
+        if (!/,\s*"[^"]+"\s*:/.test(trimmed)) { continue; }
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+                logWarn(`[agent] Repaired nested JSON in ${name}.${key} — merged ${Object.keys(parsed).length} fields`);
+                args = { ...args, ...parsed };
+                delete args[key];
+            }
+        } catch { /* not valid JSON — leave as-is */ }
+    }
     return args;
 }
 
@@ -486,4 +537,156 @@ export function levenshtein(a: string, b: string): number {
         }
     }
     return dp[m][n];
+}
+
+// ── Theme A: fuzzy tool-name resolution + arg type coercion ──────────────────
+
+/**
+ * Resolve a possibly-mangled tool name to a known tool name.
+ *
+ * Handles the common small-model failure modes:
+ *   - case differences          ReadFile → read_file
+ *   - separator differences     readFile / read-file / readfile → read_file
+ *   - typos                    read_fle → read_file (levenshtein ≤ 2)
+ *   - suffix noise             read_file() / read_file: → read_file
+ *
+ * Returns the canonical name, or `name` unchanged if nothing matches confidently.
+ */
+export function resolveToolName(name: string, knownNames: string[]): string {
+    if (knownNames.includes(name)) { return name; }
+    // Strip trailing punctuation/parens noise: "read_file()" → "read_file"
+    const stripped = name.replace(/[()\s:]+$/, '');
+    if (knownNames.includes(stripped)) { return stripped; }
+
+    const norm = (s: string) => s.toLowerCase().replace(/[-_\s]/g, '');
+    const strippedNorm = norm(stripped);
+    for (const t of knownNames) {
+        if (norm(t) === strippedNorm) { return t; }
+    }
+    // Fuzzy: levenshtein on the normalized form, threshold scaled to name length
+    let best: string | null = null;
+    let bestDist = Infinity;
+    for (const t of knownNames) {
+        const d = levenshtein(strippedNorm, norm(t));
+        if (d < bestDist) { bestDist = d; best = t; }
+    }
+    const threshold = strippedNorm.length <= 6 ? 1 : 2;
+    if (best !== null && bestDist <= threshold) { return best; }
+    return name;
+}
+
+/**
+ * Coerce arg values to the types the tool schema expects.
+ *
+ * Small models frequently emit `"limit": "10"` or `"backup": "true"` — the
+ * handlers then fail on typeof checks or produce NaN. This pass coerces
+ * numeric-looking strings to numbers and boolean-looking strings to booleans
+ * for the well-known arg names. Unknown arg names are left untouched.
+ */
+const NUMERIC_ARG_NAMES = new Set(['offset', 'limit', 'width', 'height', 'depth', 'max_turns', 'max_sources', 'interval_hours', 'count', 'start_line', 'end_line', 'task_id']);
+const BOOL_ARG_NAMES = new Set(['backup', 'force', 'dry_run', 'center']);
+
+export function coerceToolArgs(args: Record<string, unknown>): Record<string, unknown> {
+    let changed = false;
+    const out: Record<string, unknown> = { ...args };
+    for (const key of Object.keys(out)) {
+        const val = out[key];
+        if (typeof val !== 'string') { continue; }
+        const trimmed = val.trim();
+        if (NUMERIC_ARG_NAMES.has(key) && trimmed !== '' && /^-?\d+(\.\d+)?$/.test(trimmed)) {
+            out[key] = Number(trimmed);
+            changed = true;
+        } else if (BOOL_ARG_NAMES.has(key)) {
+            const lower = trimmed.toLowerCase();
+            if (lower === 'true' || lower === 'yes' || lower === '1') { out[key] = true; changed = true; }
+            else if (lower === 'false' || lower === 'no' || lower === '0') { out[key] = false; changed = true; }
+        }
+    }
+    return changed ? out : args;
+}
+
+// ── Theme A steps 2-3: schema-driven arg coercion + structured required-arg errors ──
+
+/** Minimal JSON-schema property descriptor we read from tool definitions. */
+interface SchemaProp { type?: string; enum?: unknown[]; }
+
+/**
+ * Coerce arg values to the types the tool's JSON schema declares.
+ * Handles: "50" → 50 (number), "true" → true (boolean),
+ * '[1,2]' → [1,2] (array), '{"a":1}' → {a:1} (object).
+ * Never throws — uncoercible values are left as-is (step 3 reports them).
+ */
+export function coerceArgsBySchema(
+    args: Record<string, unknown>,
+    schema: { properties?: Record<string, SchemaProp> } | undefined,
+): Record<string, unknown> {
+    if (!schema || !schema.properties) { return args; }
+    let changed = false;
+    const out: Record<string, unknown> = { ...args };
+    for (const key of Object.keys(out)) {
+        const spec = schema.properties[key];
+        if (!spec || !spec.type) { continue; }
+        const val = out[key];
+        if (typeof val !== 'string') { continue; }
+        const trimmed = val.trim();
+        if (trimmed === '') { continue; }
+        try {
+            if (spec.type === 'number' || spec.type === 'integer') {
+                if (/^-?\d+(\.\d+)?$/.test(trimmed)) { out[key] = Number(trimmed); changed = true; }
+            } else if (spec.type === 'boolean') {
+                const lower = trimmed.toLowerCase();
+                if (lower === 'true' || lower === 'yes' || lower === '1') { out[key] = true; changed = true; }
+                else if (lower === 'false' || lower === 'no' || lower === '0') { out[key] = false; changed = true; }
+            } else if (spec.type === 'array') {
+                if (trimmed.startsWith('[')) {
+                    const parsed = JSON.parse(trimmed);
+                    if (Array.isArray(parsed)) { out[key] = parsed; changed = true; }
+                } else if (trimmed.includes(',')) {
+                    // "a,b,c" → ["a","b","c"] for string arrays
+                    out[key] = trimmed.split(',').map(s => s.trim()).filter(s => s.length > 0);
+                    changed = true;
+                }
+            } else if (spec.type === 'object') {
+                if (trimmed.startsWith('{')) {
+                    const parsed = JSON.parse(trimmed);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) { out[key] = parsed; changed = true; }
+                }
+            }
+        } catch { /* leave as-is; step 3 validation reports it */ }
+    }
+    return changed ? out : args;
+}
+
+/**
+ * Validate required args against the tool schema and produce a per-field
+ * structured error message (step 3). Returns null when args are valid,
+ * otherwise a message listing each missing/wrong-typed field + expected type.
+ */
+export function validateRequiredArgs(
+    args: Record<string, unknown>,
+    schema: { properties?: Record<string, SchemaProp>; required?: string[] } | undefined,
+): string | null {
+    if (!schema || !schema.required || schema.required.length === 0) { return null; }
+    const missing: string[] = [];
+    const wrongType: string[] = [];
+    for (const req of schema.required) {
+        const val = args[req];
+        if (val === undefined || val === null || val === '') {
+            const expected = schema.properties?.[req]?.type ?? 'any';
+            missing.push(`"${req}" (expected type: ${expected})`);
+            continue;
+        }
+        const spec = schema.properties?.[req];
+        if (spec?.type && typeof val !== spec.type && !(spec.type === 'integer' && typeof val === 'number')) {
+            // Only flag when the value is NOT a coercible string (coercion runs first)
+            if (!(typeof val === 'string')) {
+                wrongType.push(`"${req}" got ${Array.isArray(val) ? 'array' : typeof val}, expected ${spec.type}`);
+            }
+        }
+    }
+    if (missing.length === 0 && wrongType.length === 0) { return null; }
+    const parts: string[] = [];
+    if (missing.length > 0) { parts.push(`missing required arg(s): ${missing.join(', ')}`); }
+    if (wrongType.length > 0) { parts.push(`wrong type(s): ${wrongType.join(', ')}`); }
+    return `[INVALID ARGS] ${parts.join('; ')}. Fix the call and retry.`;
 }

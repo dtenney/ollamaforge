@@ -470,6 +470,7 @@ const msgHandlers = {
     },
 
     contextStats: (msg) => {
+        updateContextUsage(msg.percentage ?? 0, msg.usedTokens ?? 0, msg.totalTokens ?? 0);
         updateTokenIndicator();
     },
 

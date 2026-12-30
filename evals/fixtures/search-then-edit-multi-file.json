@@ -1,0 +1,17 @@
+{
+  "name": "search-then-edit-multi-file",
+  "tags": ["refactor", "multi-file", "search"],
+  "model": null,
+  "prompt": "The constant MAX_RETRIES is defined in src/config.ts and used in src/client.ts. Rename it to MAX_ATTEMPTS in both files. Search first to find all usages.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 12,
+  "expect": {
+    "toolsCalled": ["search_files"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": ["MAX_ATTEMPTS"],
+    "finalNotContains": ["MAX_RETRIES"],
+    "maxToolCalls": 30,
+    "noLoopDetected": true
+  }
+}

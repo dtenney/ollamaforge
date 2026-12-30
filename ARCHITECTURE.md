@@ -313,6 +313,31 @@ Multi-model routing optionally sends read-only tool turns to a fast/cheap model 
 - `deepResearch` — loaded when the model calls the `deep_research` tool
 - `skillLibrary` — loaded when the model calls the `use_skill` tool
 
+### Agent Harness (`src/harness/`)
+
+The agent loop is being incrementally decomposed into composable, independently-testable modules under `src/harness/`. Each module is a pure extraction — same inputs, same outputs, no behaviour change.
+
+| Module | Phase | Purpose |
+|--------|-------|---------|
+| `types.ts` | 0 | Interface contracts: `TurnContext`, `LoopState`, `AgentLimits`, `ModelClient`, `ContextStrategy`, `ToolDispatcher`, `TurnResult` |
+| `contextAssembler.ts` | 1 | Builds the full message array sent to the model (system prompt + history + context addenda) |
+| `historyManager.ts` | 1 | Auto-compact + history trim; keeps context window under budget |
+| `responseParser.ts` | 2 | Parses tool calls from text-mode and native-mode responses; strips self-talk and think blocks |
+| `loopGuard.ts` | 2 | Idle-turn detector, velocity nudge, loop-detection utilities |
+| `turnExecutor.ts` | 2 + 6 | `TurnExecutor` interface; `AgentTurnExecutor` facade; `OllamaModelClient` (wraps `streamChatRequest`) |
+| `toolDispatcher.ts` | 3 + 6 | `AgentToolDispatcher` facade; `ToolRegistry` (register/unregister per-tool handlers) |
+| `contextStrategy.ts` | 6 | `NullContextStrategy`, `CodeIndexContextStrategy`, `createDefaultStrategy` |
+
+**Swappability (Phase 6 payoff):**
+- **Model**: inject any `ModelClient` impl (real Ollama, mock, llama.cpp server)
+- **Tools**: register per-tool handlers in `ToolRegistry`; unregistered tools fall back to `Agent.executeTool()`
+- **Context**: swap relevance scoring via `ContextStrategy` (smartContext, codeIndex, or custom)
+
+**Testing strategy:**
+- Each harness module has a dedicated unit test file in `src/test/unit/`
+- `agentHarness.test.ts` is the integration regression suite (run separately with `--max-old-space-size=4096`)
+- Private Agent methods extracted during Phase 4 (`_executeModelCall`, `_handleSpiralAbortRecovery`, `_parseModelResponse`) are tested indirectly via harness integration tests
+
 ### Memory System (`src/memoryCore.ts`)
 Six tiers, lowest = most important:
 

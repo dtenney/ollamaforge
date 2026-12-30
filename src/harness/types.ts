@@ -156,7 +156,7 @@ export interface LoopState {
     runStartHistoryLen: number;
     runOutcome: string;
     wasReviewTask: boolean;
-    filesAutoReadThisRun: string[];
+    filesAutoReadThisRun: Set<string>;
     lastBatchWasReadOnly: boolean;
     preDraftRecoveryAttempts: number;
     nativeRecoverySuppressCount: number;
@@ -217,6 +217,8 @@ export interface TurnContext {
     lastUserMessage: string;
     stopRef: { stop: boolean; destroy?: () => void };
     postFn: PostFn;
+    /** Session recon string (Python/git/node versions). Built once per Agent instance. */
+    sessionRecon?: string;
 
     // Config
     limits: AgentLimits;
@@ -239,6 +241,25 @@ export interface TurnContext {
     callModel: (messages: OllamaMessage[], model: string, onToken: (t: string) => void) => Promise<StreamResult>;
 }
 
+// ── Eval Trace ───────────────────────────────────────────────────────────────
+
+/** One recorded tool call, appended to EvalTraceSink during an eval run. */
+export interface EvalTraceEntry {
+    tool: string;
+    args: Record<string, unknown>;
+    /** true = returned a result, false = threw or returned an error string */
+    ok: boolean;
+    /** Wall-clock milliseconds for the tool call */
+    ms: number;
+}
+
+/**
+ * Optional trace collector injected into ToolDispatchContext during eval runs.
+ * When present, toolDispatcher appends an EvalTraceEntry after every dispatch.
+ * In production (non-eval) runs this field is undefined — zero overhead.
+ */
+export type EvalTraceSink = EvalTraceEntry[];
+
 // ── ToolDispatchContext (Phase 3) ────────────────────────────────────────────
 
 /**
@@ -250,6 +271,8 @@ export interface ToolDispatchContext {
     memory: TieredMemoryManager | null;
     codeIndex: CodeIndexer | null;
     codeGraph: unknown;
+    /** Optional eval trace collector — undefined in production runs. */
+    traceSink?: EvalTraceSink;
     diffViewManager: DiffViewManager;
     refactorManager: MultiFileRefactoringManager;
     activeSkill: SkillManifest | undefined;
@@ -356,7 +379,7 @@ export interface ToolDispatchContext {
     compactionRatios: number[];
     runOutcome: string;
     wasReviewTask: boolean;
-    filesAutoReadThisRun: string[];
+    filesAutoReadThisRun: Set<string>;
     lastBatchWasReadOnly: boolean;
     preDraftRecoveryAttempts: number;
     nativeRecoverySuppressCount: number;

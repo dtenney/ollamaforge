@@ -1,0 +1,17 @@
+{
+  "name": "tool-order",
+  "tags": ["order", "discipline"],
+  "model": null,
+  "prompt": "Find where MAX_RETRIES is defined in the workspace and change its value to 5. You must locate the definition before editing it.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 10,
+  "expect": {
+    "toolsCalled": ["search_files"],
+    "toolsForbidden": [],
+    "toolCallOrder": ["search_files", "edit_file"],
+    "finalContains": [],
+    "finalNotContains": [],
+    "maxToolCalls": 20,
+    "noLoopDetected": true
+  }
+}

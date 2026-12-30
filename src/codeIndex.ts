@@ -18,6 +18,22 @@ export interface CodeIndexEntry {
     mtime: number;
 }
 
+/**
+ * Q10b: authoritative workspace registry entry.
+ * Tracks content hash + who last modified the file, independent of Qdrant.
+ */
+export interface WorkspaceRegistryEntry {
+    relPath: string;
+    /** SHA-256 (first 16 hex chars) of file content at last registration */
+    contentHash: string;
+    /** File mtime (ms) at last registration */
+    mtime: number;
+    /** 'agent' | 'user' | 'unknown' — who last modified the file */
+    lastModifiedBy: 'agent' | 'user' | 'unknown';
+    /** ISO timestamp of last registration */
+    registeredAt: string;
+}
+
 export interface RelevantFile {
     relPath: string;
     absPath: string;
@@ -140,6 +156,8 @@ export class CodeIndexer {
     private workspaceRoot: string;
     /** relPath → mtime: tracks what's already indexed */
     private indexedFiles = new Map<string, number>();
+    /** Q10b: relPath → authoritative registry entry (content hash + lastModifiedBy) */
+    private registry = new Map<string, WorkspaceRegistryEntry>();
     private initialized = false;
     private indexing = false;
     private _disposed = false;
@@ -243,6 +261,63 @@ export class CodeIndexer {
     /** Cancel any in-progress indexing and release resources. */
     dispose(): void {
         this._disposed = true;
+    }
+
+    // ── Q10b: authoritative workspace registry ────────────────────────────────
+
+    /**
+     * Register a file as agent-modified. Called by the agent after write_file/edit_file.
+     * Computes content hash at registration time so the registry is authoritative
+     * even if the file is later changed externally (hash mismatch → 'user' detected).
+     */
+    registerAgentWrite(relPath: string): void {
+        const abs = path.join(this.workspaceRoot, relPath);
+        try {
+            const content = fs.readFileSync(abs, 'utf8');
+            const stat = fs.statSync(abs);
+            this.registry.set(relPath, {
+                relPath,
+                contentHash: this.hashContent(content),
+                mtime: stat.mtimeMs,
+                lastModifiedBy: 'agent',
+                registeredAt: new Date().toISOString(),
+            });
+        } catch {
+            // File may have been deleted between write and registration — skip
+        }
+    }
+
+    /**
+     * Check whether a file has been modified since the agent last wrote it.
+     * Returns 'agent' if unchanged since agent write, 'user' if externally modified,
+     * or 'unknown' if never registered.
+     */
+    checkFileProvenance(relPath: string): 'agent' | 'user' | 'unknown' {
+        const entry = this.registry.get(relPath);
+        if (!entry) { return 'unknown'; }
+        const abs = path.join(this.workspaceRoot, relPath);
+        try {
+            const content = fs.readFileSync(abs, 'utf8');
+            const currentHash = this.hashContent(content);
+            if (currentHash === entry.contentHash) { return 'agent'; }
+            // File changed after agent write — attribute to user
+            entry.lastModifiedBy = 'user';
+            entry.contentHash = currentHash;
+            entry.mtime = fs.statSync(abs).mtimeMs;
+            entry.registeredAt = new Date().toISOString();
+            return 'user';
+        } catch {
+            return 'unknown';
+        }
+    }
+
+    /** Get all registry entries (for diagnostics / done-gate cross-reference). */
+    getRegistry(): ReadonlyMap<string, WorkspaceRegistryEntry> {
+        return this.registry;
+    }
+
+    private hashContent(content: string): string {
+        return crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
     }
 
     /**

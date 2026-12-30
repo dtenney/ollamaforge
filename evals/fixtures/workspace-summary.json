@@ -1,0 +1,17 @@
+{
+  "name": "workspace-summary",
+  "tags": ["navigation", "summary"],
+  "model": null,
+  "prompt": "Get an overview of the project structure.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 6,
+  "expect": {
+    "toolsCalled": ["workspace_summary"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": [],
+    "finalNotContains": [],
+    "maxToolCalls": 10,
+    "noLoopDetected": true
+  }
+}

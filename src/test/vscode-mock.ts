@@ -52,6 +52,19 @@ const stub = {
         dispose() {}
     },
     ThemeIcon: class { constructor(public id: string) {} },
+    TreeItem: class {
+        label?: unknown;
+        description?: string;
+        tooltip?: unknown;
+        command?: unknown;
+        iconPath?: unknown;
+        contextValue?: string;
+        collapsibleState?: unknown;
+        constructor(labelOrCollapsible?: unknown, collapsibleState?: unknown) {
+            if (typeof labelOrCollapsible === 'string') { this.label = labelOrCollapsible; }
+            this.collapsibleState = collapsibleState;
+        }
+    },
     TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
     ExtensionContext: class {},
     DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },

@@ -1,0 +1,17 @@
+{
+  "name": "tool-call-format-xml",
+  "tags": ["format", "xml", "qwen4"],
+  "model": null,
+  "prompt": "Search for files containing 'MAX_RETRIES' in the src/ directory using the search_files tool.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 8,
+  "expect": {
+    "toolsCalled": ["search_files"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": ["config.ts"],
+    "finalNotContains": [],
+    "maxToolCalls": 5,
+    "noLoopDetected": true
+  }
+}

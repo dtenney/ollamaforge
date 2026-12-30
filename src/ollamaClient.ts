@@ -24,6 +24,23 @@ export interface StreamResult {
     avgLogprob: number | null;
     /** Full thinking/reasoning content from <think> block, if any. */
     thinking: string;
+    /** Per-request performance stats from Ollama's final chunk (stolen from LLM_Harness's diagnostic report). */
+    perf?: {
+        /** Wall time from request start to stream end, in seconds. */
+        wallSeconds: number;
+        /** Time from request start to first content/thinking token, in seconds. */
+        timeToFirstToken: number | null;
+        /** Model load duration in seconds (0 if model was already warm). */
+        loadSeconds: number;
+        /** Prompt eval tokens/sec, or null if unavailable. */
+        promptTokPerSec: number | null;
+        /** Output eval tokens/sec, or null if unavailable. */
+        outputTokPerSec: number | null;
+        /** Prompt eval token count, or null if unavailable. */
+        promptTokens: number | null;
+        /** Output eval token count, or null if unavailable. */
+        outputTokens: number | null;
+    };
 }
 
 // ── Endpoint helpers ──────────────────────────────────────────────────────────
@@ -243,15 +260,17 @@ export function streamChatRequest(
         // Auto-enable thinking for models with native chain-of-thought support,
         // even if the user hasn't explicitly toggled it.
         const modelLower = model.toLowerCase();
-        const modelSupportsThinking = /qwen3|deepseek-r1|deepseek-r2|gemma4|phi4-reasoning/.test(modelLower);
+        const modelSupportsThinking = /qwen3|qwen4|deepseek-r1|deepseek-r2|gemma4|phi4-reasoning/.test(modelLower);
         const thinkingEnabled = cfg.enableThinking || modelSupportsThinking;
         if (thinkingEnabled) {
             // `think` is a top-level Ollama parameter, NOT inside options{} — sending it inside options
             // causes "invalid option provided: think" warnings in Ollama logs (OLLAMA_LOOP_BUG.md).
             // For Qwen3.8+, `think` also accepts effort levels: "low", "medium", "high".
             // Map our config value ("xhigh" → "high"; empty → true for on/off compat).
-            const thinkValue: string | boolean = (cfg.reasoningEffort && /qwen3/i.test(modelLower))
-                ? (cfg.reasoningEffort === 'xhigh' ? 'high' : cfg.reasoningEffort)
+            // Qwen3 supports: "low", "medium", "high" (no "xhigh").
+            // Qwen4 supports: "xhigh", "high", "low", "off".
+            const thinkValue: string | boolean = (cfg.reasoningEffort && /qwen3|qwen4/i.test(modelLower))
+                ? (cfg.reasoningEffort === 'xhigh' && !/qwen4/i.test(modelLower) ? 'high' : cfg.reasoningEffort)
                 : true;
             (payload as Record<string, unknown>).think = thinkValue;
             // Accuracy over speed: use lower temperature when thinking is on.
@@ -278,7 +297,8 @@ export function streamChatRequest(
         // Do NOT send reasoning_effort here — it only works on /v1/chat/completions (OpenAI compat).
         // keep_alive: how long Ollama holds the model in GPU memory after the request.
         // Configured by the user; defaults to '10m' to avoid cold-start latency on consecutive calls.
-        if (cfg.keepAlive) { payload.keep_alive = cfg.keepAlive; }
+        // Ollama rejects bare integers like "-1" ("missing unit in duration") — normalize.
+        if (cfg.keepAlive) { payload.keep_alive = normalizeKeepAlive(cfg.keepAlive); }
 
         const body = JSON.stringify(payload);
         const thinkVal = (payload as Record<string, unknown>).think;
@@ -331,6 +351,11 @@ export function streamChatRequest(
                 let buf = '';
                 let resolved = false;
                 let thinkingStarted = false;
+                // Perf tracking (stolen from LLM_Harness diagnostic report): wall time, TTFT,
+                // and Ollama's own eval stats from the final `done` chunk.
+                const _reqStart = Date.now();
+                let _firstTokenAt: number | null = null;
+                let _perf: StreamResult['perf'] | undefined;
 
                 // Idle-read timeout: if no data arrives for 120s the stream has silently stalled.
                 // The socket-level timeout (600s) only fires if the connection drops — it won't
@@ -520,6 +545,7 @@ export function streamChatRequest(
                                 // Send thinking via sentinel tokens so the webview can render
                                 // it as a collapsible <details> block. Accumulate for return value too.
                                 if (!thinkingStarted) {
+                                    if (_firstTokenAt === null) { _firstTokenAt = Date.now(); }
                                     onToken('\x01THINK_START\x01');
                                     thinkingStarted = true;
                                 }
@@ -594,6 +620,7 @@ export function streamChatRequest(
                                 }
                             }
                             if (p.message?.content) {
+                                if (_firstTokenAt === null) { _firstTokenAt = Date.now(); }
                                 if (thinkingStarted && !fullContent) {
                                     thinkingStarted = false;
                                     onToken('\x01THINK_END\x01');
@@ -685,6 +712,28 @@ export function streamChatRequest(
                                 if (fullThinking) { logInfo(`[think] ${fullThinking.length} thinking chars`); }
                                 if (avgLogprob !== null) { logInfo(`[logprobs] avg=${avgLogprob.toFixed(3)} over ${logprobCount} tokens`); }
                                 logInfo(`Stream done — ${fullContent.length} chars, ${toolCalls.length} tool calls`);
+                                // Perf stats from Ollama's final chunk (stolen from LLM_Harness):
+                                // load_duration / prompt_eval_duration / eval_duration are in nanoseconds.
+                                const wallSeconds = (Date.now() - _reqStart) / 1000;
+                                const loadSeconds = typeof p.load_duration === 'number' ? p.load_duration / 1e9 : 0;
+                                const promptTokens = typeof p.prompt_eval_count === 'number' ? p.prompt_eval_count : null;
+                                const outputTokens = typeof p.eval_count === 'number' ? p.eval_count : null;
+                                const promptTokPerSec = (typeof p.prompt_eval_duration === 'number' && p.prompt_eval_duration > 0 && promptTokens)
+                                    ? promptTokens / (p.prompt_eval_duration / 1e9) : null;
+                                const outputTokPerSec = (typeof p.eval_duration === 'number' && p.eval_duration > 0 && outputTokens)
+                                    ? outputTokens / (p.eval_duration / 1e9) : null;
+                                _perf = {
+                                    wallSeconds,
+                                    timeToFirstToken: _firstTokenAt !== null ? (_firstTokenAt - _reqStart) / 1000 : null,
+                                    loadSeconds,
+                                    promptTokPerSec,
+                                    outputTokPerSec,
+                                    promptTokens,
+                                    outputTokens,
+                                };
+                                if (outputTokPerSec !== null) {
+                                    logInfo(`[perf] wall=${wallSeconds.toFixed(1)}s ttft=${_perf.timeToFirstToken?.toFixed(2) ?? 'n/a'}s load=${loadSeconds.toFixed(2)}s prompt=${promptTokPerSec !== null ? promptTokPerSec.toFixed(1) : 'n/a'}tok/s output=${outputTokPerSec.toFixed(1)}tok/s (${outputTokens ?? '?'} tokens)`);
+                                }
                                 // Raw per-call transcript (JSONL) — the un-summarized debugging record.
                                 logTranscript({
                                     ts: new Date().toISOString(),
@@ -695,6 +744,7 @@ export function streamChatRequest(
                                     content: fullContent || undefined,
                                     tool_calls: toolCalls.length ? toolCalls : undefined,
                                     avg_logprob: avgLogprob,
+                                    perf: _perf,
                                 });
                                 // If the model produced thinking but no visible content and no tool calls,
                                 // it got stuck in the thinking block and stopped. Return empty content —
@@ -707,7 +757,7 @@ export function streamChatRequest(
                                         if (headline) { onToken('\x01THINK_HEADLINE\x01' + headline); }
                                     }).catch(() => {});
                                 }
-                                resolve({ content: effectiveContent, toolCalls, avgLogprob, thinking: fullThinking });
+                                resolve({ content: effectiveContent, toolCalls, avgLogprob, thinking: fullThinking, perf: _perf });
                             }
                         } catch { /* skip malformed line */ }
                     }
@@ -722,7 +772,7 @@ export function streamChatRequest(
                         // Log a warning so the user knows the response may be truncated.
                         logInfo(`[stream] WARNING: stream ended without completion marker — ${fullContent.length} chars received, ${toolCalls.length} tool calls. Response may be truncated.`);
                         const avgLogprob = logprobCount > 0 ? logprobSum / logprobCount : null;
-                        resolve({ content: fullContent, toolCalls, avgLogprob, thinking: fullThinking });
+                        resolve({ content: fullContent, toolCalls, avgLogprob, thinking: fullThinking, perf: _perf ? { ..._perf, wallSeconds: (Date.now() - _reqStart) / 1000 } : undefined });
                     }
                     // Best-effort: check if the model's allocated context is too small
                     checkContextLength(model, _contextWarnPostFn);
@@ -925,12 +975,28 @@ export async function generateChatTitle(
 }
 
 /**
+ * Normalize a keep_alive value for the Ollama API.
+ * Ollama rejects bare integers like "-1" with HTTP 400 "missing unit in duration".
+ * Accepts duration strings ("10m", "1h", "infinite") and bare numbers (treated as seconds).
+ */
+export function normalizeKeepAlive(value: string | number): string {
+    const s = String(value).trim();
+    if (s === '' || s === '0') { return '0s'; }
+    // Already has a unit suffix (m/s/h/ms) or is a keyword Ollama accepts.
+    if (/^[-+]?\d+(\.\d+)?(ns|us|ms|s|m|h)$/.test(s) || s === 'infinite') { return s; }
+    // Bare integer (e.g. "-1", "60") — Ollama interprets bare numbers as seconds,
+    // but rejects negatives without a unit; append 's' to make it explicit.
+    if (/^[-+]?\d+(\.\d+)?$/.test(s)) { return `${s}s`; }
+    return s;
+}
+
+/**
  * Send a keep-alive (empty generate) to Ollama to pre-load the model into GPU memory.
  * Fires-and-forgets — any error is silently ignored.
  */
 export function keepAliveModel(model: string): void {
     const { hostname, port } = getEndpoint();
-    const keepAlive = getConfig().keepAlive || '-1';
+    const keepAlive = normalizeKeepAlive(getConfig().keepAlive || '-1');
     const body = JSON.stringify({ model, keep_alive: keepAlive, prompt: '', stream: false });
     try {
         const req = makeRequest(

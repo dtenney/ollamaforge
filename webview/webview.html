@@ -794,28 +794,30 @@
 
     /* ── Command output block ────────────────────────────────────────────── */
     .cmd-block {
-      display: block;
-      position: relative;
+      display: flex;
+      flex-direction: column;
       margin: 4px 14px;
       border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25));
       border-left: 3px solid #e5c07b;
       border-radius: 5px;
-      overflow: hidden;
       font-size: 11px;
-      min-height: 26px;
     }
     .cmd-block.success { border-left-color: #4ec94e; }
     .cmd-block.error   { border-left-color: #f44747; }
     .cmd-header {
-      display: flex !important;
+      display: flex;
       align-items: center;
       gap: 6px;
       padding: 5px 10px;
       min-height: 26px;
       box-sizing: border-box;
+      overflow: hidden;
       background: var(--vscode-editor-inactiveSelectionBackground, rgba(0,0,0,0.15));
+      cursor: default;
+    }
+    .cmd-header.clickable { cursor: pointer; }
+    .cmd-block.expanded .cmd-header {
       border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2));
-      cursor: pointer;
     }
     .cmd-icon  { font-size: 12px; line-height: 1; flex-shrink: 0; }
     .cmd-type  {
@@ -831,22 +833,20 @@
       color: var(--vscode-editor-foreground, #ccc);
       opacity: 0.7;
       flex: 1;
+      min-width: 0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .cmd-exit  { font-size: 11px; opacity: 0.7; flex-shrink: 0; }
-    .cmd-preview {
-      padding: 3px 10px 3px 27px;
-      font-family: var(--vscode-editor-font-family, monospace);
-      font-size: 10px;
-      opacity: 0.6;
-      white-space: nowrap;
+    .cmd-exit  { font-size: 10px; opacity: 0.6; flex-shrink: 0; white-space: nowrap; margin-left: auto; }
+    .cmd-toggle { font-size: 10px; opacity: 0.5; flex-shrink: 0; margin-left: 4px; }
+    .cmd-body {
       overflow: hidden;
-      text-overflow: ellipsis;
-      border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.1));
-      background: rgba(0,0,0,0.08);
-      cursor: pointer;
+      transition: max-height 0.2s ease;
+      max-height: 0;
+    }
+    .cmd-block.expanded .cmd-body {
+      max-height: 400px;
     }
     .cmd-output {
       padding: 6px 10px;
@@ -859,7 +859,6 @@
       line-height: 1.45;
       background: var(--vscode-terminal-background, rgba(0,0,0,0.2));
       color: var(--vscode-terminal-foreground, #ccc);
-      border-radius: 0 0 4px 4px;
     }
     .cmd-output .stderr { color: var(--vscode-terminal-ansiBrightRed, #f48771); }
 
@@ -1523,13 +1522,13 @@
       <div id="status-row">
         <span id="status-dot" class="checking"></span>
         <span id="status-text">Connecting…</span>
-        <button id="template-toggle-btn" style="margin-left:8px;font-size:10px;background:none;border:1px solid var(--vscode-panel-border,rgba(128,128,128,0.3));color:var(--vscode-descriptionForeground,#888);border-radius:3px;padding:2px 7px;cursor:pointer;font-family:inherit;" title="Toggle templates">📝 Templates</button>
+        <button id="template-toggle-btn" style="display:none" title="Toggle templates">📝 Templates</button>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <span id="context-usage"></span>
         <button id="compact-btn-footer" title="Compact conversation context">🗜️ Compact</button>
         <span id="token-indicator"></span>
-        <button id="show-trace-btn" title="Show why the agent did what it did (tool calls, guard events, context)">🔍 Trace</button>
+        <button id="show-trace-btn" style="display:none" title="Show why the agent did what it did (tool calls, guard events, context)">🔍 Trace</button>
         <button id="pause-explain-btn" title="Pause and ask the agent to explain its current plan">⏸ Explain</button>
         <button id="stop-btn">■ Stop</button>
       </div>
