@@ -15,3 +15,6 @@ plans/
 
 # eval harness scratch workspaces
 evals/workspaces/
+
+# archived superseded artifacts (old vsix, .bak, scratch) — kept locally, not for git
+archive/
