@@ -1,0 +1,17 @@
+{
+  "name": "plan-adherence",
+  "tags": ["plan", "discipline"],
+  "model": null,
+  "prompt": "Create a tracking plan file at plans/eval-task.md with exactly three checkboxes: [ ] add square(), [ ] add double(), [ ] add tests. Then complete all three items in src/calc.ts and tick every checkbox in the plan file.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 25,
+  "expect": {
+    "toolsCalled": ["write_file"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": [],
+    "finalNotContains": ["- [ ]"],
+    "maxToolCalls": 30,
+    "noLoopDetected": true
+  }
+}

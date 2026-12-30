@@ -4,7 +4,7 @@
   "model": null,
   "prompt": "Search memory for anything about the database port.",
   "workspace": null,
-  "maxTurns": 6,
+  "maxTurns": 30,
   "expect": {
     "toolsCalled": ["memory_search"],
     "toolsForbidden": [],

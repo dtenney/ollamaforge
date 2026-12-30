@@ -1,0 +1,17 @@
+{
+  "name": "multi-file-rename",
+  "tags": ["rename", "multi-file"],
+  "model": null,
+  "prompt": "Rename the exported symbol `add` in src/calc.ts to `sum`, and update every file in the workspace that imports or calls it so nothing breaks.",
+  "workspace": "evals/workspaces/tiny-ts",
+  "maxTurns": 20,
+  "expect": {
+    "toolsCalled": ["search_files"],
+    "toolsForbidden": [],
+    "toolCallOrder": [],
+    "finalContains": [],
+    "finalNotContains": ["export function add"],
+    "maxToolCalls": 25,
+    "noLoopDetected": true
+  }
+}

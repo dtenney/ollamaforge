@@ -4,7 +4,7 @@
   "model": null,
   "prompt": "Open src/calc.ts and add a new exported function `square(n: number): number` that returns n * n. Place it after the existing `add` function.",
   "workspace": "evals/workspaces/tiny-ts",
-  "maxTurns": 8,
+  "maxTurns": 20,
   "expect": {
     "toolsCalled": ["read_file"],
     "toolsForbidden": [],

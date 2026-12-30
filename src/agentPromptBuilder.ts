@@ -413,6 +413,12 @@ Your sole purpose is software engineering, system administration, and technical 
   get_diagnostics    -- VS Code errors/warnings for a file
   read_terminal      -- VS Code terminal output${webSearchLine ? `\n${webSearchLine}` : ''}${generateImageLine ? `\n${generateImageLine}` : ''}
 
+### Example calls (most-used tools)
+edit_file:
+  edit_file({"path": "src/config.ts", "old_string": "const MAX = 10", "new_string": "const MAX = 20"})
+write_file:
+  write_file({"path": "src/newModule.ts", "content": "export const helper = (): string => 'ok';\n"})
+
 ## Tool routing
 Use the right tool for the job — do not fall back to shell_read when a native tool exists:
 - Read a file → read_file (NOT shell_read+cat)
