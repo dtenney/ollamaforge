@@ -106,6 +106,9 @@ export class HistoryManager {
         const summary = this.buildCompactSummary(messages.length - kept.length);
         kept.push({ role: 'system', content: summary });
 
+        // Theme B (Q2): verify preservation invariants survived compaction
+        this.probeCompactionAmnesia(messages, kept);
+
         return kept;
     }
 
@@ -189,6 +192,26 @@ export class HistoryManager {
      */
     private buildCompactSummary(messagesRemoved: number): string {
         return `[CONTEXT COMPACTED] ${messagesRemoved} earlier messages were removed to stay within the context window. The WIP snapshot above captures the current state. If you need details from the removed messages, use memory_search to retrieve them.`;
+    }
+
+    /**
+     * Compaction amnesia probe (Theme B, Q2): after a compaction pass, verify
+     * the kept history still contains the preservation invariants — at least
+     * one user turn, and any hard-constraint user messages that existed before
+     * compaction. Logs a warning (never throws) if an invariant was lost.
+     */
+    private probeCompactionAmnesia(before: OllamaMessage[], after: OllamaMessage[]): void {
+        const HARD_CONSTRAINT_RE = /never|always|don't|must|required/i;
+        const beforeUser = before.filter(m => m.role === 'user');
+        const afterUser = after.filter(m => m.role === 'user');
+        if (beforeUser.length > 0 && afterUser.length === 0) {
+            logWarn('[context] Amnesia probe: compaction dropped ALL user turns');
+        }
+        const beforeConstraints = before.filter(m => m.role !== 'tool' && HARD_CONSTRAINT_RE.test(m.content)).length;
+        const afterConstraints = after.filter(m => m.role !== 'tool' && HARD_CONSTRAINT_RE.test(m.content)).length;
+        if (beforeConstraints > 0 && afterConstraints === 0) {
+            logWarn(`[context] Amnesia probe: compaction dropped all ${beforeConstraints} hard-constraint messages`);
+        }
     }
 
     /**

@@ -303,10 +303,21 @@ export class TieredMemoryManager {
             if (trimmedContent.length < 20) {
                 throw new Error('Memory content too short (< 20 chars) — write a complete sentence describing the fact');
             }
-            // Detect pure JSON/code: starts with { or [ and has no prose sentences
+            // Detect pure JSON/code with no prose explanation.
+            // Reject if: starts with { or [ (JSON) with no prose sentences,
+            // or starts with ``` (code fence), or is 3+ lines of ONLY code with no prose words.
             const looksLikePureJson = /^[\[{]/.test(trimmedContent) && !/[.!?]\s/.test(trimmedContent.slice(1));
-            if (looksLikePureJson) {
-                throw new Error('Memory content appears to be pure JSON/code with no prose — add a human-readable explanation');
+            const looksLikeCodeFence = trimmedContent.startsWith('```');
+            // "Pure code" = 3+ non-blank lines all matching code-only patterns AND no prose words
+            // (lowercase sequences of 4+ chars that don't look like identifiers).
+            // A mention of code in a prose sentence ("function foo() needs X") has prose words — passes.
+            const codeLines = trimmedContent.split('\n').filter(l => l.trim());
+            const allLinesAreCode = codeLines.length >= 3
+                && codeLines.every(l => /^[\s\t]*(\/\/|#|--|function |const |let |var |def |class |import |export |return |if \(|for \(|\})/.test(l) || /^\s*$/.test(l));
+            const hasProseWords = /\b[a-z]{4,}\s+[a-z]{4,}\b/.test(trimmedContent); // at least two adjacent prose words
+            const looksLikePureCode = allLinesAreCode && !hasProseWords;
+            if (looksLikePureJson || looksLikeCodeFence || looksLikePureCode) {
+                throw new Error('Memory content appears to be pure JSON/code with no prose — add a human-readable explanation of what this means');
             }
 
             const trimmed = content.slice(0, TieredMemoryManager.MAX_NOTE_LEN);

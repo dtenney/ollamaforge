@@ -419,6 +419,8 @@ edit_file:
 write_file:
   write_file({"path": "src/newModule.ts", "content": "export const helper = (): string => 'ok';\n"})
 
+**Keep tool-call arguments concise — under 3000 characters per call.** For large edits, use edit_file_at_line with line numbers instead of pasting whole files into old_string/new_string. For large new files, write_file the full content once — never re-send unchanged content in repeated calls.
+
 ## Tool routing
 Use the right tool for the job — do not fall back to shell_read when a native tool exists:
 - Read a file → read_file (NOT shell_read+cat)

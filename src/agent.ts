@@ -2369,6 +2369,7 @@ ${capped}`);
         this.memoryWritesThisResponse = 0; // Reset rate limiter for this response
         this._emptyMemoryWriteCount = 0;   // Reset empty-content retry counter
         this._forceStopAfterBatch = false; // Reset force-stop flag
+        this._forceStopWasLoopDetect = false; // Reset loop-detect reason flag
         this._nativeRecoverySuppressCount = 0; // Reset native-recovery suppression counter
         this._webFetchImperative = false;      // Reset injection firewall flag — must not carry over across runs
         this._lastWebFetchTurn = -1;           // Reset web fetch turn tracker
@@ -2477,6 +2478,12 @@ ${capped}`);
             this._responseFingerprints = [];
             this._textOnlyFingerprints = [];
             this._recentToolSigs = [];         // Also reset sliding-window tool-sig loop detector
+        } else {
+            // On auto-continuation: always clear _recentToolSigs — if the previous run was
+            // force-stopped by the loop detector it left up to 2 stale sigs in the window.
+            // Those stale sigs would immediately re-trigger the detector on the first new call,
+            // giving a false-positive "loop detected" on a fresh continuation.
+            this._recentToolSigs = [];
         }
         // NOTE: do NOT seed _totalEditsThisSession from history on session restore.
         // Doing so caused isVerificationSweep to fire after the first edit in a new message,
@@ -5235,6 +5242,14 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     // not just a tool failure it can ignore.
                     this.history.push({ role: 'user', content: loopMsg });
                     post({ type: 'toolResult', id: toolId, name, success: false, preview: `(loop detected -- ${loopyName} called ${maxSigCount}x)` });
+                    // For run_command/shell_read loops: the nudge alone is insufficient because the
+                    // model starts a new turn and retries. Force-stop the outer turn loop so the user
+                    // sees the problem and can intervene instead of burning turns indefinitely.
+                    if (loopyName === 'run_command' || loopyName === 'shell_read') {
+                        this._forceStopAfterBatch = true;
+                        this._forceStopWasLoopDetect = true;
+                        post({ type: 'text', text: `\n\n---\n*Agent stopped: \`${loopyName}\` called ${maxSigCount}× with the same failing command. The command is not working — please check the error output above and adjust the approach.*` });
+                    }
                     break;
                 }
 
@@ -5297,6 +5312,13 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     this.lastToolSignature = '';
                     this.consecutiveSameToolCalls = 0;
                     this.lastToolName = '';
+                    // For run_command/shell_read repeated failures, stop the outer loop too —
+                    // the model will just retry next turn otherwise, burning turns indefinitely.
+                    if (name === 'run_command' || name === 'shell_read') {
+                        this._forceStopAfterBatch = true;
+                        this._forceStopWasLoopDetect = true;
+                        post({ type: 'text', text: `\n\n---\n*Agent stopped: \`${name}\` repeated with identical args. The command is not working — please review the error above and try a different approach.*` });
+                    }
                     break;
                 }
 
@@ -7464,20 +7486,23 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
 
             // Sleep sentinel propagation: inner batch signaled a clean completion -- exit outer loop
             if (breakAfterBatch) { break; }
-            // Empty memory write retry limit hit — stop immediately, don't loop for another LLM turn
+            // Force-stop signals from inner batch (loop detector or memory write retry limit)
             if (this._forceStopAfterBatch) {
-                logInfo('[agent] _forceStopAfterBatch: empty memory_tier_write retry limit hit — stopping loop');
                 loopExhausted = false;
-                // Distinguish: did the agent complete real work this run (shell/file ops) or did it
-                // only attempt memory writes? If real work was done, the empty memory write is a
-                // harmless housekeeping failure — emit a clean done message, not a "task paused" error.
-                const realWorkTools = ['run_command', 'shell_read', 'write_file', 'edit_file', 'edit_file_at_line', 'create_file'];
-                const lastRealWork = [...this._toolCallsThisRun].reverse()
-                    .find(tc => realWorkTools.includes(tc.name ?? ''));
-                const doneMsg = lastRealWork
-                    ? `Done. (Memory note was not saved — content was empty.)`
-                    : `Task paused — memory save failed (content lost from context). Resume to continue.`;
-                post({ type: 'text', text: doneMsg });
+                if (!this._forceStopWasLoopDetect) {
+                    // Memory write retry limit: distinguish real work vs memory-only failure
+                    logInfo('[agent] _forceStopAfterBatch: empty memory_tier_write retry limit hit — stopping loop');
+                    const realWorkTools = ['run_command', 'shell_read', 'write_file', 'edit_file', 'edit_file_at_line', 'create_file'];
+                    const lastRealWork = [...this._toolCallsThisRun].reverse()
+                        .find(tc => realWorkTools.includes(tc.name ?? ''));
+                    const doneMsg = lastRealWork
+                        ? `Done. (Memory note was not saved — content was empty.)`
+                        : `Task paused — memory save failed (content lost from context). Resume to continue.`;
+                    post({ type: 'text', text: doneMsg });
+                } else {
+                    // Loop detector: message already posted inline — just log and stop
+                    logInfo('[agent] _forceStopAfterBatch: loop detector force-stopped the run');
+                }
                 break;
             }
 
@@ -15305,6 +15330,8 @@ ${sampleHtml}
     private _emptyMemoryWriteCount = 0;
     /** Set to true by memory_tier_write when empty-content retry limit hit — outer loop stops after batch */
     private _forceStopAfterBatch = false;
+    /** Set to true when _forceStopAfterBatch is triggered by loop detection (not memory failure) — suppresses duplicate outer-loop message */
+    private _forceStopWasLoopDetect = false;
 
     /** Track how many times native tool call recovery was suppressed this turn (thinking/output mismatch loop) */
     private _nativeRecoverySuppressCount = 0;
