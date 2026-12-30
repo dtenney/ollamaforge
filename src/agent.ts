@@ -4184,7 +4184,10 @@ IMPORTANT: This is background context only. If the user has given you a specific
                 const _planningNarrationRe = /\b(?:let me (?:write|create|build|run|check|look|explore|read|find|search|examine|review|start|begin|try|fix|update|rewrite|add|remove|now\b)|i(?:'ll| will) (?:write|create|build|run|check|look|explore|read|find|search|examine|review|start|begin|try|fix|update|rewrite|add|remove|now\b)|looking (?:at|for|into)|checking |searching |reading |exploring |now i(?:'ll| will| need| should)|i should |i need to |the user (?:is |wants |has |needs |asked )|status:|next step:|next:|plan:)\b/i;
                 const isPlanningNarration = _planningNarrationRe.test(resp)
                     // Also catch responses that end with a clear statement of upcoming work
-                    || /\b(?:before (?:editing|making|applying|changing|modifying|updating|proceeding)|(?:then|next)[,.]?\s+(?:i(?:'ll| will)|let me)|(?:about to|going to|will now)\s+\w)\b/i.test(resp.trim().slice(-200));
+                    || /\b(?:before (?:editing|making|applying|changing|modifying|updating|proceeding)|(?:then|next)[,.]?\s+(?:i(?:'ll| will)|let me)|(?:about to|going to|will now)\s+\w)\b/i.test(resp.trim().slice(-200))
+                    // Transition announcements: "Now checking X", "Starting with Y", "Moving on to Z"
+                    // These signal the agent is about to begin a new phase of work, not giving a final answer.
+                    || /\b(?:now (?:checking|looking|reading|verifying|confirming|examining|running|starting|building|wiring|adding|fixing)|starting with|moving on to|moving to|next up[,:]|working (?:through|on) (?:these|this|the)|first[,:]?\s+(?:check|look|read|verify|run|confirm))\b/i.test(resp);
 
                 // Tools called this run — agent is mid-task.
                 const toolsCalledThisRun = this._toolCallsThisRun.length > 0;
