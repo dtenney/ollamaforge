@@ -4362,6 +4362,55 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     continue;
                 }
 
+                // File-reference gate: if the user asked about a file (prompt contains a file path)
+                // and this turn produced a text answer with ZERO tool calls, the model answered
+                // from memory/hallucination without reading the file. Inject a correction that
+                // forces a read_file call. Only fires once per run (not on retry turns) and only
+                // when no file-read tools have been called at all this run.
+                const _filePathRe = /\b[\w./\\-]+\.(ts|js|tsx|jsx|py|go|rs|java|md|json|yaml|yml|toml|sh|bash|css|html|txt|conf|cfg|ini|env)\b/i;
+                const _fpMatch = _filePathRe.exec(this._currentTaskMessage ?? '');
+                const _userMentionedFile = _fpMatch !== null;
+                const _noReadThisRun = !this._toolCallsThisRun.some(tc =>
+                    tc.name === 'read_file' || tc.name === 'gather_context' || tc.name === 'shell_read'
+                );
+                const _isFileAnswerWithoutRead = _userMentionedFile
+                    && _noReadThisRun
+                    && !toolsCalledThisRun   // zero tools this turn
+                    && turnHasText           // model produced a text answer
+                    && turn === 0;           // only on the first turn (turn is 0-indexed) — avoid repeat injection
+                                             // Note: fires even on isLegitimateStop — file hallucination
+                                             // must be corrected even when the model signals "done"
+                if (_isFileAnswerWithoutRead && _fpMatch) {
+                    // Auto-read the file and inject its contents so the model answers from real data.
+                    // A text-only nudge ("you must call read_file") is unreliable — small models often
+                    // believe the file is already in context and produce empty/repeated responses.
+                    // Injecting the actual content is the only approach that reliably works.
+                    // We dispatch via the normal executeTool path so the trace hook fires (evals see it).
+                    try {
+                        const _fsMod = await import('fs');
+                        const _filePath = path.isAbsolute(_fpMatch[0])
+                            ? _fpMatch[0]
+                            : path.join(this.workspaceRoot, _fpMatch[0]);
+                        if (_fsMod.existsSync(_filePath)) {
+                            const _relPath = path.relative(this.workspaceRoot, _filePath).replace(/\\/g, '/');
+                            // Dispatch read_file through normal tool execution so trace hooks fire
+                            const _readResult = await this.executeTool('read_file', { path: _relPath }, `filegate_${Date.now()}`);
+                            const _injection = `[SYSTEM: The file was not read before answering. Here is the actual content of "${_relPath}"${_readResult ? ' — use this to answer accurately' : ' (read failed)'}:]\n\n${_readResult}\n\nNow re-answer the user's question using the actual file content above.`;
+                            this.history.push({ role: isTextMode ? 'user' : 'tool', content: _injection });
+                            logWarn(`[agent] File-reference gate: dispatched read_file for "${_relPath}" (model skipped it)`);
+                            continue;
+                        }
+                    } catch (_e) {
+                        // File read failed — fall through to text nudge
+                    }
+                    // Fallback: file not found or unreadable — text correction only
+                    const _fpHint = ` Call read_file on "${_fpMatch[0]}" now.`;
+                    const fileReadCorrection = `[SYSTEM] STOP. You answered a question about a file without reading it. You do NOT have the file contents in your context.${_fpHint}`;
+                    this.history.push({ role: isTextMode ? 'user' : 'tool', content: fileReadCorrection });
+                    logWarn(`[agent] File-reference gate: injected text correction (file not found: ${_fpMatch[0]})`);
+                    continue;
+                }
+
                 // Phase-handoff is now a legitimate stop (above) — only pass permission questions
                 // to interceptPermissionSeeking, not phase-handoff phrases.
                 if (this.interceptPermissionSeeking(endsWithPermissionQuestion, false, isTextMode, post)) {

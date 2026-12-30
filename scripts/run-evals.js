@@ -26,6 +26,33 @@ const REPORT_DIR = path.join(__dirname, '..', '.ollamaforge', 'evals');
 const DEFAULT_MODEL = process.env.EVAL_MODEL || 'qwen4:latest';
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://192.168.0.29:11434';
 
+// ── Headless config bootstrap ─────────────────────────────────────────────────
+// The agent reads its Ollama endpoint from vscode config 'ollamaForge.serverUrl'.
+// The vscode mock's getConfiguration() returns the passed default for any key,
+// which would point at localhost:11434. Patch the mock so headless runs hit the
+// real Ollama server.
+function bootstrapHeadlessConfig(overrides = {}) {
+  const vscode = require('vscode');
+  const store = Object.assign({
+    'ollamaForge.serverUrl': OLLAMA_URL,
+    'ollamaForge.model': DEFAULT_MODEL,
+    // trustLevel=yolo: skip all confirmation prompts in eval runs
+    'ollamaForge.trustLevel': 'yolo',
+  }, overrides);
+  vscode.workspace.getConfiguration = (section) => ({
+    get: (key, defaultValue) => {
+      const fullKey = section ? `${section}.${key}` : key;
+      return fullKey in store ? store[fullKey] : defaultValue;
+    },
+    update: () => Promise.resolve(),
+    has: (key) => {
+      const fullKey = section ? `${section}.${key}` : key;
+      return fullKey in store;
+    },
+    inspect: () => undefined,
+  });
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────────
 // ─── parseArgs ────────────────────────────────────────────────────────────────
 
@@ -340,24 +367,98 @@ async function runFixture(fixture, model) {
   console.log(`\n[${fixture.name}] Running...`);
   const startTime = Date.now();
 
-  // For now, this is a placeholder that simulates a run.
-  // In a real implementation, this would:
-  //   1. Spin up a headless agent loop (or use the extension's agent.ts directly)
-  //   2. Inject the fixture prompt
-  //   3. Collect tool calls + final output
-  //   4. Return the actual results
+  // ── Resolve workspace ──────────────────────────────────────────────────────
+  const wsRel = fixture.workspace || '.';
+  const wsAbs = path.resolve(__dirname, '..', wsRel);
+  if (!fs.existsSync(wsAbs)) {
+    console.error(`[${fixture.name}] Workspace not found: ${wsAbs}`);
+    return { name: fixture.name, pass: false, checks: [{ check: 'workspace', pass: false, detail: `Missing: ${wsRel}` }] };
+  }
 
-  // Simulated actual results (replace with real agent invocation):
+  // ── Load vscode mock + bootstrap config + load compiled agent ───────────────
+  // require() is cached so vscode-mock only registers once per process, but
+  // bootstrapHeadlessConfig() re-patches the getConfiguration mock each fixture
+  // so the serverUrl/model are always set before the agent reads them.
+  let Agent, setToolTraceHook;
+  try {
+    require(path.join(__dirname, '..', 'dist', 'test', 'vscode-mock.js'));
+    // Pass maxTurns from fixture into vscode config so agent respects it
+    const configOverrides = {};
+    if (fixture.maxTurns) configOverrides['ollamaForge.maxTurnsPerSession'] = fixture.maxTurns;
+    bootstrapHeadlessConfig(configOverrides);
+    const agentMod = require(path.join(__dirname, '..', 'dist', 'agent.js'));
+    Agent = agentMod.Agent;
+    setToolTraceHook = agentMod.setToolTraceHook;
+  } catch (err) {
+    console.error(`[${fixture.name}] Failed to load agent: ${err.message}`);
+    return { name: fixture.name, pass: false, checks: [{ check: 'load', pass: false, detail: err.message }] };
+  }
+
+  // ── Collect tool calls via trace hook ──────────────────────────────────────
+  const toolCalls = [];
+  if (typeof setToolTraceHook === 'function') {
+    setToolTraceHook((entry) => {
+      toolCalls.push({ name: entry.tool, args: entry.args, ok: entry.ok, ms: entry.ms });
+    });
+  }
+
+  // ── Run the agent (with hard wall-clock timeout) ───────────────────────────
+  let finalOutput = '';
+  const effectiveModel = fixture.model || model;
+  const timeoutMs = (fixture.timeoutSeconds || 120) * 1000;
+  let agent;
+  try {
+    agent = new Agent(wsAbs, null, null);
+    let inThinkBlock = false;
+    const runPromise = agent.run(fixture.prompt, effectiveModel, (msg) => {
+      if (!msg) return;
+      // 'token' is the streaming type; filter out think-block content (\x01THINK_START\x01 .. \x01THINK_END\x01)
+      if (msg.type === 'token' && msg.text) {
+        if (msg.text.includes('\x01THINK_START\x01')) { inThinkBlock = true; return; }
+        if (msg.text.includes('\x01THINK_END\x01'))   { inThinkBlock = false; return; }
+        if (!inThinkBlock) finalOutput += msg.text;
+      }
+      if (msg.type === 'chunk'  && msg.content) finalOutput += msg.content;
+      if (msg.type === 'text'   && msg.text)    finalOutput += msg.text;
+    });
+    let _timeoutHandle;
+    const timeoutPromise = new Promise((_, reject) => {
+      _timeoutHandle = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs / 1000}s`)), timeoutMs);
+    });
+    try {
+      await Promise.race([runPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(_timeoutHandle);
+    }
+  } catch (err) {
+    console.error(`[${fixture.name}] Agent run error: ${err.message}`);
+    if (!finalOutput) finalOutput = `ERROR: ${err.message}`;
+  } finally {
+    if (agent) { try { agent.dispose(); } catch (_) {} }
+    if (typeof setToolTraceHook === 'function') setToolTraceHook(null);
+  }
+
+  // ── Detect tool call loop (>50% consecutive identical tool names) ───────────
+  let loopDetected = false;
+  if (toolCalls.length > 4) {
+    const names = toolCalls.map(t => t.name);
+    let repeats = 0;
+    for (let i = 1; i < names.length; i++) {
+      if (names[i] === names[i - 1]) repeats++;
+    }
+    if (repeats / names.length > 0.5) loopDetected = true;
+  }
+
   const actual = {
-    toolsCalled: ['read_file', 'edit_file'],
-    toolCallCount: 2,
-    finalOutput: 'Done. Added triple function to src/calc.ts.',
-    loopDetected: false,
+    toolsCalled: toolCalls.map(t => t.name),
+    toolCallCount: toolCalls.length,
+    finalOutput,
+    loopDetected,
   };
 
   const score = scoreFixture(fixture, actual);
   const duration = Date.now() - startTime;
-  console.log(`[${fixture.name}] ${score.pass ? 'PASS' : 'FAIL'} (${duration}ms)`);
+  console.log(`[${fixture.name}] ${score.pass ? 'PASS' : 'FAIL'} (${duration}ms, ${toolCalls.length} tool calls)`);
   return score;
 }
 
