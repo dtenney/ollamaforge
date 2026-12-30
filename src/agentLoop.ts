@@ -327,7 +327,8 @@ export class StreamFilter {
 
         // Q15-C: Think-block spiral detection — 6-gram repetition check on think content.
         // If the model is stuck in a thinking loop, abort before it floods context.
-        if (this._thinkBuf.length > 500) {
+        // Only check when we're actually inside a think block (between  and  tags).
+        if (this._inThinkBlock && this._thinkBuf.length > 500) {
             const thinkTail = this._thinkBuf.slice(-800);
             const words = thinkTail.split(/\s+/).filter(w => w.length > 2);
             if (words.length >= 30) {
@@ -336,7 +337,8 @@ export class StreamFilter {
                     const gram = words.slice(i, i + 6).join(' ').toLowerCase();
                     ngramFreq[gram] = (ngramFreq[gram] ?? 0) + 1;
                 }
-                if (Object.values(ngramFreq).some(c => c >= 3)) {
+                // Require 5+ repetitions of the same 6-gram (matches line-based threshold)
+                if (Object.values(ngramFreq).some(c => c >= 5)) {
                     this._spiralAborted = true;
                     return true;
                 }
