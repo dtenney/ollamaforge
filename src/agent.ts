@@ -9851,6 +9851,21 @@ ${mcpResult}`;
 
                 const full = this.safePath(root, rel);
 
+                // Duplicate-insert guard: if new_string already exists verbatim in the file,
+                // the edit has already been applied (or was applied in a previous edit in this run).
+                // Block silently and return success so the model moves on instead of re-applying.
+                if (!forceOverwrite && newString && newString.trim().length > 40 && oldString) {
+                    try {
+                        const existingContent = fs.readFileSync(full, 'utf8');
+                        const normNew = newString.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+                        const normExisting = existingContent.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+                        if (normExisting.includes(normNew)) {
+                            logWarn(`[edit_file] Duplicate-insert blocked on "${rel}" — new_string already in file`);
+                            return `[ALREADY APPLIED] The content you are trying to add is already present in "${rel}" — a previous edit already inserted it. Do NOT edit again. Move on to the next step (syntax check or deployment).`;
+                        }
+                    } catch { /* file may not exist yet — skip check */ }
+                }
+
                 // Force-overwrite mode: used for corrupted files that cannot be edited normally.
                 // Skips old_string matching and whole-file-rewrite guards.
                 if (forceOverwrite) {
