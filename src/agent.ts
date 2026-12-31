@@ -1408,6 +1408,8 @@ export class Agent {
     public _planConfirmed: boolean = false;
     /** Count of one-at-a-time enumeration-style shell_read/run_command calls this run */
     private _enumerationCallCount: number = 0;
+    /** Track grep-per-file enumeration: maps grep pattern stem -> set of file paths grepped */
+    private _grepPerFileTracker = new Map<string, Set<string>>();
     /** Whether the SSH inline script guard has fired this run (resets each run to avoid repeated blocks) */
     private _sshInlineGuardFired: boolean = false;
     /** Count of failed python3 -c one-liner attempts this run -- after 1 failure the guard fires */
@@ -2543,6 +2545,7 @@ ${capped}`);
         // If it's a confirmation and we're still in 'research' (never made edits last run), stay in research.
         this._preflightWriteGateFired = false; // Reset pre-flight write gate
         this._enumerationCallCount = 0;        // Reset enumeration loop counter
+        this._grepPerFileTracker.clear();      // Reset grep-per-file tracker
         this._sshInlineGuardFired = false;     // Reset SSH inline script guard
         // Plan-first mode: persists across the initial run but clears when user confirms.
         // Reset _planConfirmed each run so a new "before you proceed" request re-arms it.
@@ -5612,6 +5615,39 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                         this.consecutiveSameToolCalls = 0;
                         this.lastToolName = '';
                         break;
+                    }
+                }
+
+                // Grep-per-file enumeration detector: catches the pattern where the agent
+                // runs the same grep command on many different files one at a time instead of
+                // using grep -r or find | xargs grep. Fires when 5+ different files are grepped
+                // with the same pattern stem within a single run.
+                if (name === 'shell_read' || name === 'run_command') {
+                    const _grepCmd = String(args.command ?? '');
+                    // Match: grep [-flags] 'pattern' path/to/File.ext
+                    const _grepMatch = _grepCmd.trim().match(/^grep\s+(?:-[a-zA-Z]+\s+)*'([^']{3,60})'\s+(\S+)/);
+                    if (_grepMatch) {
+                        const _patternStem = _grepMatch[1].slice(0, 40); // normalize to first 40 chars
+                        const _filePath = _grepMatch[2];
+                        if (!this._grepPerFileTracker.has(_patternStem)) {
+                            this._grepPerFileTracker.set(_patternStem, new Set());
+                        }
+                        const _fileSet = this._grepPerFileTracker.get(_patternStem)!;
+                        _fileSet.add(_filePath);
+                        if (_fileSet.size >= 5) {
+                            logWarn(`[agent] Grep-per-file enumeration detected: pattern "${_patternStem}" run on ${_fileSet.size} files`);
+                            this._grepPerFileTracker.delete(_patternStem); // Reset so it can re-fire if model ignores
+                            const _grepHint = `[SYSTEM: STOP. You are running the same grep on individual files one at a time — this always produces dozens of tool calls and spirals.\n\nUse ONE recursive grep instead:\n  grep -rn '${_patternStem}' android-app/app/src/main/java/\n\nThis searches ALL files at once and returns everything in a single call. Do NOT grep individual files again. Run the recursive grep now.]`;
+                            if (isTextMode) {
+                                this.history.push({ role: 'user', content: _grepHint });
+                            } else {
+                                this.history.push({ role: 'tool', content: _grepHint });
+                            }
+                            post({ type: 'toolResult', id: toolId, name, success: true, preview: '(grep-per-file loop detected — use grep -r instead)' });
+                            this.consecutiveSameToolCalls = 0;
+                            this.lastToolName = '';
+                            break;
+                        }
                     }
                 }
 
