@@ -5349,6 +5349,12 @@ IMPORTANT: This is background context only. If the user has given you a specific
                         this._forceStopAfterBatch = true;
                         this._forceStopWasLoopDetect = true;
                         post({ type: 'text', text: `\n\n---\n*Agent stopped: \`${loopyName}\` called ${maxSigCount}× with the same failing command. The command is not working — please check the error output above and adjust the approach.*` });
+                    } else if (loopyName === 'memory_tier_write') {
+                        // Repeated memory_tier_write loops (duplicate/rejected writes) must force-stop.
+                        // The nudge message alone is not enough — the model retries next turn.
+                        this._forceStopAfterBatch = true;
+                        this._forceStopWasLoopDetect = true;
+                        post({ type: 'text', text: `\n\n---\n*Agent stopped: \`memory_tier_write\` called ${maxSigCount}× with the same content (duplicates rejected). Skipping memory bookkeeping — task is complete.*` });
                     } else if (loopyName === 'memory_search') {
                         // Repeated identical memory_search with no results = task-context loss.
                         // Force-stop so the greeting-reset correction can fire on the next turn
@@ -5522,9 +5528,11 @@ Write the script locally now.]`;
                     // shell_read (which uses a different pty path) works correctly for SSH.
                     // Transparently redirect single SSH commands to shell_read so the agent doesn't
                     // oscillate between run_command (fails) and shell_read (works) for SSH.
-                    // ssh and scp without && chains: route to shell_read which handles these reliably on Windows.
-                    // run_command SSH on Windows consistently returns 1 line / fails; shell_read works.
-                    const isSingleSshOrScp = /^\s*(ssh|scp)\b/.test(cmd0) && !/&&/.test(cmd0);
+                    // ALL ssh/scp commands: always route to shell_read on Windows.
+                    // run_command SSH on Windows consistently fails (1 line output); shell_read works.
+                    // The && inside `ssh host 'cmd1 && cmd2'` is a remote shell op, not a local chain —
+                    // the SSH chain blocker below must NOT apply to it. Route before that check.
+                    const isSingleSshOrScp = /^\s*(ssh|scp)\b/.test(cmd0);
                     if (isSingleSshOrScp) {
                         logInfo('[agent] run_command SSH/SCP on Windows — transparently routing to shell_read');
                         const sshResult = await this.executeTool('shell_read', args, toolId);
