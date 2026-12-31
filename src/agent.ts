@@ -1303,6 +1303,8 @@ export class Agent {
     /** True when the previous tool batch had a shell command that failed (non-zero exit or near-empty output).
      *  Used to suppress isLegitimateStop on the next text-only turn — the agent is diagnosing, not done. */
     private _lastBatchHadShellFailure = false;
+    /** Files that passed py_compile this run — prevents re-checking the same file after a clean pass. */
+    private _pyCompilePassedThisRun = new Set<string>();
     /** Staged-edit queue (item 3.3 diff-first): edits proposed but not yet written to disk. */
     private _stagedEdits: Array<{ id: number; path: string; oldString: string; newString: string; destructive: boolean }> = [];
     private _stagedEditSeq = 0;
@@ -2494,6 +2496,7 @@ ${capped}`);
         }
         this._lastBatchWasReadOnly = false;    // Reset read-only batch flag
         this._lastBatchHadShellFailure = false; // Reset shell-failure flag
+        this._pyCompilePassedThisRun.clear();  // Reset syntax-check cache
         // Reset loop-detection fingerprints on genuine user messages, but NOT on auto-continuations.
         if (!_isAutoContinuation) {
             this._responseFingerprints = [];
@@ -6085,6 +6088,32 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
                     }
                 }
                 // ── End no-progress detector ──────────────────────────────────
+
+                // py_compile repeat-check gate: if this exact .py file already passed
+                // py_compile this run, skip re-execution and return a cached OK.
+                // The model tends to loop on "verify → verify again" after a clean pass.
+                if (name === 'run_command' || name === 'shell_read') {
+                    const _cmd0 = String(args.command ?? '');
+                    const _pyCheckMatch = _cmd0.match(/py_compile\b.*?([\w./\\-]+\.py)/i);
+                    if (_pyCheckMatch) {
+                        const _pyFile = _pyCheckMatch[1].replace(/\\/g, '/');
+                        const _pyBase = _pyFile.split('/').pop() ?? _pyFile;
+                        const _alreadyPassed = this._pyCompilePassedThisRun.has(_pyFile)
+                            || [...this._pyCompilePassedThisRun].some(f => (f.split('/').pop() ?? f) === _pyBase);
+                        if (_alreadyPassed) {
+                            logInfo(`[py_compile-gate] Skipping repeat check for "${_pyFile}" — already passed this run`);
+                            const _cachedMsg = `OK\n\n[SYNTAX ALREADY VERIFIED] "${_pyFile}" already passed py_compile this run. Do NOT check it again. Move on to the next step.`;
+                            post({ type: 'toolResult', id: toolId, name, success: true, preview: 'OK (cached — already verified this run)' });
+                            if (isTextMode) {
+                                this.history.push({ role: 'user', content: `Tool ${name} returned:\n${_cachedMsg}` });
+                            } else {
+                                this.history.push({ role: 'tool', content: _cachedMsg });
+                            }
+                            _progressThisTurn = true;
+                            continue;
+                        }
+                    }
+                }
 
                 let toolResult: string;
                 let _missingArgHandled = false; // set true when handleMissingArg already pushed to history
@@ -14177,6 +14206,14 @@ ${sampleHtml}
                         } else {
                             result += `\n\n[DIAGNOSIS TASK] The user asked you to investigate failures, not fix them. Your job is to:\n1. Read the error output and trace the root cause\n2. Explain clearly what is broken and why\n3. STOP -- do not modify any files, do not offer to fix the fixture, do not ask "should I fix it--\nIf the user wants a fix, they will ask. Your deliverable is the diagnosis, not the repair.`;
                         }
+                    }
+                }
+
+                // Track py_compile successes for repeat-check guard (see pre-execution check in dispatch loop).
+                {
+                    const pyCompileMatch = cmd.match(/py_compile\b.*?([\w./\\-]+\.py)/i);
+                    if (pyCompileMatch && exitCode === 0) {
+                        this._pyCompilePassedThisRun.add(pyCompileMatch[1].replace(/\\/g, '/'));
                     }
                 }
 
