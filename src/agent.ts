@@ -5536,9 +5536,19 @@ Write the script locally now.]`;
                     if (isSingleSshOrScp) {
                         logInfo('[agent] run_command SSH/SCP on Windows — transparently routing to shell_read');
                         const sshResult = await this.executeTool('shell_read', args, toolId);
-                        post({ type: 'toolResult', id: toolId, name, success: !sshResult.startsWith('[ERROR'), preview: sshResult.slice(0, 120) });
+                        const sshSuccess = !sshResult.startsWith('[ERROR');
+                        post({ type: 'toolResult', id: toolId, name, success: sshSuccess, preview: sshResult.slice(0, 120) });
                         this._toolCallsThisRun.push({ name: 'shell_read', path: undefined });
                         this._pathReadCountsThisRun.set('__ssh__', (this._pathReadCountsThisRun.get('__ssh__') ?? 0) + 1);
+                        // Add result to history so the model sees the output on its next turn.
+                        // Without this, the model thinks the command is still pending and says "waiting for approval".
+                        const sshHistContent = `Tool run_command returned:\n${sshResult}`;
+                        if (isTextMode) {
+                            this.history.push({ role: 'user', content: sshHistContent });
+                        } else {
+                            this.history.push({ role: 'tool', content: sshResult });
+                        }
+                        _progressThisTurn = true;
                         continue;
                     }
                     // On Windows/Git Bash, ssh 'cmd1 && cmd2' chains are forbidden.
