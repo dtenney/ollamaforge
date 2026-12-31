@@ -2390,7 +2390,6 @@ ${capped}`);
         this._emptyMemoryWriteCount = 0;   // Reset empty-content retry counter
         this._forceStopAfterBatch = false; // Reset force-stop flag
         this._forceStopWasLoopDetect = false; // Reset loop-detect reason flag
-        this._sshChainViolationCount = 0;   // Reset SSH chain violation counter
         this._nativeRecoverySuppressCount = 0; // Reset native-recovery suppression counter
         this._webFetchImperative = false;      // Reset injection firewall flag — must not carry over across runs
         this._lastWebFetchTurn = -1;           // Reset web fetch turn tracker
@@ -5522,74 +5521,6 @@ Write the script locally now.]`;
                 // IMPORTANT: Only block write-new-content patterns, NOT read-modify-write patches.
                 // Patterns like: content = open(f).read(); content = content.replace(...); open(f,'w').write(content)
                 // are legitimate in-place patches and MUST be allowed through.
-                if (name === 'run_command' && process.platform === 'win32') {
-                    const cmd0 = String(args.command ?? '');
-                    // On Windows/Git Bash, any SSH command issued via run_command is unreliable —
-                    // shell_read (which uses a different pty path) works correctly for SSH.
-                    // Transparently redirect single SSH commands to shell_read so the agent doesn't
-                    // oscillate between run_command (fails) and shell_read (works) for SSH.
-                    // ALL ssh/scp commands: always route to shell_read on Windows.
-                    // run_command SSH on Windows consistently fails (1 line output); shell_read works.
-                    // The && inside `ssh host 'cmd1 && cmd2'` is a remote shell op, not a local chain —
-                    // the SSH chain blocker below must NOT apply to it. Route before that check.
-                    const isSingleSshOrScp = /^\s*(ssh|scp)\b/.test(cmd0);
-                    if (isSingleSshOrScp) {
-                        logInfo('[agent] run_command SSH/SCP on Windows — transparently routing to shell_read');
-                        const sshResult = await this.executeTool('shell_read', args, toolId);
-                        const sshSuccess = !sshResult.startsWith('[ERROR');
-                        post({ type: 'toolResult', id: toolId, name, success: sshSuccess, preview: sshResult.slice(0, 120) });
-                        this._toolCallsThisRun.push({ name: 'shell_read', path: undefined });
-                        this._pathReadCountsThisRun.set('__ssh__', (this._pathReadCountsThisRun.get('__ssh__') ?? 0) + 1);
-                        // Add result to history so the model sees the output on its next turn.
-                        // Without this, the model thinks the command is still pending and says "waiting for approval".
-                        const sshHistContent = `Tool run_command returned:\n${sshResult}`;
-                        if (isTextMode) {
-                            this.history.push({ role: 'user', content: sshHistContent });
-                        } else {
-                            this.history.push({ role: 'tool', content: sshResult });
-                        }
-                        _progressThisTurn = true;
-                        continue;
-                    }
-                    // On Windows/Git Bash, ssh 'cmd1 && cmd2' chains are forbidden.
-                    // Detect: ssh ... '...' where the quoted section contains &&
-                    // Allow: simple `cd /dir && ./run.sh` (single && to enter a dir before running)
-                    const SSH_CHAIN_RE = /\bssh\b[^'"]*['"]([^'"]*&&[^'"]*&&[^'"]*)['"]/;
-                    const SSH_CHAIN_SIMPLE_RE = /\bssh\b[^'"]*['"]([^'"]*&&[^'"]*)['"]/;
-                    const sshChainMatch = SSH_CHAIN_RE.exec(cmd0) || SSH_CHAIN_SIMPLE_RE.exec(cmd0);
-                    if (sshChainMatch) {
-                        // Allow `cd X && ./script` or `cd X && cmd` — single && where first part is cd
-                        const inner = sshChainMatch[1].trim();
-                        const isCdChain = /^cd\s+\S+\s*&&/.test(inner);
-                        if (!isCdChain) {
-                            logWarn('[agent] ssh && chain on Windows blocked — redirecting to separate ssh calls');
-                            const hint = `[SYSTEM: STOP. You issued \`ssh host '${inner.slice(0, 80)}'\` which chains commands with &&. This is FORBIDDEN on this Windows/Git Bash machine — if any step fails silently the remote is left broken.
-
-Split into separate ssh calls, one per step:
-  run_command: ssh host 'cmd1'
-  run_command: ssh host 'cmd2'
-  run_command: ssh host 'cmd3'
-
-Do NOT retry the && chain. Issue the first step as a separate run_command now.]`;
-                            if (isTextMode) {
-                                this.history.push({ role: 'user', content: hint });
-                            } else {
-                                this.history.push({ role: 'tool', content: hint });
-                            }
-                            post({ type: 'toolResult', id: toolId, name, success: false, preview: '(ssh && chain blocked on Windows — use separate ssh calls)' });
-                            this.consecutiveSameToolCalls = 0;
-                            this.lastToolName = '';
-                            // Count repeated SSH-chain violations — if the model keeps retrying, force-stop
-                            this._sshChainViolationCount = (this._sshChainViolationCount ?? 0) + 1;
-                            if (this._sshChainViolationCount >= 3) {
-                                this._forceStopAfterBatch = true;
-                                this._forceStopWasLoopDetect = true;
-                                post({ type: 'text', text: `\n\n---\n*Agent stopped: SSH \`&&\` chain attempted ${this._sshChainViolationCount}× despite the Windows constraint. Please split the commands manually — each step must be a separate \`run_command\`.*` });
-                            }
-                            break;
-                        }
-                    }
-                }
 
                 if (name === 'run_command') {
                     const cmd0 = String(args.command ?? '');
@@ -15533,8 +15464,6 @@ ${sampleHtml}
     private _forceStopAfterBatch = false;
     /** Set to true when _forceStopAfterBatch is triggered by loop detection (not memory failure) — suppresses duplicate outer-loop message */
     private _forceStopWasLoopDetect = false;
-    /** Count of SSH && chain violations this run — force-stops after 3 to prevent infinite retry loops */
-    private _sshChainViolationCount = 0;
 
     /** Track how many times native tool call recovery was suppressed this turn (thinking/output mismatch loop) */
     private _nativeRecoverySuppressCount = 0;
