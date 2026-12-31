@@ -1300,6 +1300,9 @@ export class Agent {
     private _gatherStallCycles = 0;
     /** Tracks whether the last batch of tool calls contained any reads (used for gather-stall detection) */
     private _lastBatchWasReadOnly = false;
+    /** True when the previous tool batch had a shell command that failed (non-zero exit or near-empty output).
+     *  Used to suppress isLegitimateStop on the next text-only turn — the agent is diagnosing, not done. */
+    private _lastBatchHadShellFailure = false;
     /** Staged-edit queue (item 3.3 diff-first): edits proposed but not yet written to disk. */
     private _stagedEdits: Array<{ id: number; path: string; oldString: string; newString: string; destructive: boolean }> = [];
     private _stagedEditSeq = 0;
@@ -2387,6 +2390,7 @@ ${capped}`);
         this._emptyMemoryWriteCount = 0;   // Reset empty-content retry counter
         this._forceStopAfterBatch = false; // Reset force-stop flag
         this._forceStopWasLoopDetect = false; // Reset loop-detect reason flag
+        this._sshChainViolationCount = 0;   // Reset SSH chain violation counter
         this._nativeRecoverySuppressCount = 0; // Reset native-recovery suppression counter
         this._webFetchImperative = false;      // Reset injection firewall flag — must not carry over across runs
         this._lastWebFetchTurn = -1;           // Reset web fetch turn tracker
@@ -2490,6 +2494,7 @@ ${capped}`);
             this._velocityNudgeFiredThisRun = false; // Only reset on genuine user messages
         }
         this._lastBatchWasReadOnly = false;    // Reset read-only batch flag
+        this._lastBatchHadShellFailure = false; // Reset shell-failure flag
         // Reset loop-detection fingerprints on genuine user messages, but NOT on auto-continuations.
         if (!_isAutoContinuation) {
             this._responseFingerprints = [];
@@ -3892,8 +3897,12 @@ IMPORTANT: This is background context only. If the user has given you a specific
             // real response. Keep only the text after the last "Final Answer:" marker.
             displayContent = stripModelSelfTalk(displayContent);
 
-            // Q10a: bilateral done signal — detect DONE/PAUSED/BLOCKED in model output
-            const _bilateralMatch = displayContent.match(/\b(DONE|PAUSED|BLOCKED)\b/i);
+            // Q10a: bilateral done signal — detect DONE/PAUSED/BLOCKED as an explicit terminal marker.
+            // Must appear as a standalone word on its own line (possibly with trailing punctuation),
+            // OR at the very end of the response after a newline. This prevents casual use of the
+            // word "done" in mid-sentence (e.g. "done-gate", "already done", "are done") from
+            // triggering an early stop.
+            const _bilateralMatch = displayContent.match(/(?:^|\n)\s*(DONE|PAUSED|BLOCKED)[.!]?\s*$/im);
             if (_bilateralMatch) {
                 _bilateralDoneSeen = true;
                 this._terminalState = _bilateralMatch[1].toUpperCase() as 'DONE' | 'PAUSED' | 'BLOCKED';
@@ -4310,12 +4319,13 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     || (endsWithQuestion && !isPlanningNarration && !isAgentGreetingReset)
                     || (hasCompletionLanguage && !isPlanningNarration && !isFirstMessageFreshSession)
                     // Text-only turn with no tools this run — model gave a standalone answer.
-                    || (turnHasText && !isPlanningNarration && !toolsCalledThisRun && !(this._taskPhase === 'research' || this._taskPhase === 'acting'))
+                    // Suppressed if the previous batch had a shell failure — the agent is diagnosing, not done.
+                    || (turnHasText && !isPlanningNarration && !toolsCalledThisRun && !(this._taskPhase === 'research' || this._taskPhase === 'acting') && !this._lastBatchHadShellFailure)
                     // This turn used only lookup tools (memory/read) + produced a substantive answer.
                     // Allow stop even in 'acting' phase — this is a Q&A response, not mid-task work.
                     // But NOT if the response ends with mid-task intent ("before editing", etc.) — that's a status update.
                     // Also suppressed on first message of fresh session — model may be summarising pasted context.
-                    || (thisTurnOnlyLookup && turnHasText && resp.trim().length > 80 && !isPlanningNarration && !endsWithMidTaskIntent && !isFirstMessageFreshSession)
+                    || (thisTurnOnlyLookup && turnHasText && resp.trim().length > 80 && !isPlanningNarration && !endsWithMidTaskIntent && !isFirstMessageFreshSession && !isAgentGreetingReset)
                     // This turn only called memory_tier_write (success, rejected, or empty-error).
                     // These writes are housekeeping — don't loop back for another LLM turn.
                     // Note: turnHasText NOT required — model may emit tool calls with no text.
@@ -4327,7 +4337,7 @@ IMPORTANT: This is background context only. If the user has given you a specific
                     // to call yet another search tool, producing a loop of redundant searches + answers.
                     // Exception: if the user asked to work through a plan file, the agent reading the plan
                     // then writing memory is NOT a finished Q&A run — it should proceed to execute steps.
-                    || (thisRunOnlyLookup && !toolCalls.length && turnHasText && resp.trim().length > 60 && !isPlanningNarration && !endsWithMidTaskIntent && !isFirstMessageFreshSession && !/\bplans?\//i.test(this._currentTaskMessage ?? ''))
+                    || (thisRunOnlyLookup && !toolCalls.length && turnHasText && resp.trim().length > 60 && !isPlanningNarration && !endsWithMidTaskIntent && !isFirstMessageFreshSession && !this._lastBatchHadShellFailure && !isAgentGreetingReset && !/\bplans?\//i.test(this._currentTaskMessage ?? ''))
                     // Model tried to expand scope to a different task list — stop the current task.
                     || isScopeEscape
                     // Model handed control back for review: "answer those and I'll start Phase 1",
@@ -5339,6 +5349,13 @@ IMPORTANT: This is background context only. If the user has given you a specific
                         this._forceStopAfterBatch = true;
                         this._forceStopWasLoopDetect = true;
                         post({ type: 'text', text: `\n\n---\n*Agent stopped: \`${loopyName}\` called ${maxSigCount}× with the same failing command. The command is not working — please check the error output above and adjust the approach.*` });
+                    } else if (loopyName === 'memory_search') {
+                        // Repeated identical memory_search with no results = task-context loss.
+                        // Force-stop so the greeting-reset correction can fire on the next turn
+                        // rather than burning turns on fruitless memory searches.
+                        this._forceStopAfterBatch = true;
+                        this._forceStopWasLoopDetect = true;
+                        post({ type: 'text', text: `\n\n---\n*Agent paused: \`memory_search\` returned no results ${maxSigCount}× for the same query. Task context may be missing from memory — please restate the goal to continue.*` });
                     }
                     break;
                 }
@@ -5501,6 +5518,21 @@ Write the script locally now.]`;
                 // are legitimate in-place patches and MUST be allowed through.
                 if (name === 'run_command' && process.platform === 'win32') {
                     const cmd0 = String(args.command ?? '');
+                    // On Windows/Git Bash, any SSH command issued via run_command is unreliable —
+                    // shell_read (which uses a different pty path) works correctly for SSH.
+                    // Transparently redirect single SSH commands to shell_read so the agent doesn't
+                    // oscillate between run_command (fails) and shell_read (works) for SSH.
+                    // ssh and scp without && chains: route to shell_read which handles these reliably on Windows.
+                    // run_command SSH on Windows consistently returns 1 line / fails; shell_read works.
+                    const isSingleSshOrScp = /^\s*(ssh|scp)\b/.test(cmd0) && !/&&/.test(cmd0);
+                    if (isSingleSshOrScp) {
+                        logInfo('[agent] run_command SSH/SCP on Windows — transparently routing to shell_read');
+                        const sshResult = await this.executeTool('shell_read', args, toolId);
+                        post({ type: 'toolResult', id: toolId, name, success: !sshResult.startsWith('[ERROR'), preview: sshResult.slice(0, 120) });
+                        this._toolCallsThisRun.push({ name: 'shell_read', path: undefined });
+                        this._pathReadCountsThisRun.set('__ssh__', (this._pathReadCountsThisRun.get('__ssh__') ?? 0) + 1);
+                        continue;
+                    }
                     // On Windows/Git Bash, ssh 'cmd1 && cmd2' chains are forbidden.
                     // Detect: ssh ... '...' where the quoted section contains &&
                     // Allow: simple `cd /dir && ./run.sh` (single && to enter a dir before running)
@@ -5529,6 +5561,13 @@ Do NOT retry the && chain. Issue the first step as a separate run_command now.]`
                             post({ type: 'toolResult', id: toolId, name, success: false, preview: '(ssh && chain blocked on Windows — use separate ssh calls)' });
                             this.consecutiveSameToolCalls = 0;
                             this.lastToolName = '';
+                            // Count repeated SSH-chain violations — if the model keeps retrying, force-stop
+                            this._sshChainViolationCount = (this._sshChainViolationCount ?? 0) + 1;
+                            if (this._sshChainViolationCount >= 3) {
+                                this._forceStopAfterBatch = true;
+                                this._forceStopWasLoopDetect = true;
+                                post({ type: 'text', text: `\n\n---\n*Agent stopped: SSH \`&&\` chain attempted ${this._sshChainViolationCount}× despite the Windows constraint. Please split the commands manually — each step must be a separate \`run_command\`.*` });
+                            }
                             break;
                         }
                     }
@@ -7600,6 +7639,9 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
             prevTurnWasReadOnly = allReadOnly && READ_ONLY_TOOLS.has(callsToExecute[0]?.function?.name ?? '');
             // Track consecutive read-only turns for reading-spiral detection
             if (toolCalls.length > 0) {
+                // Any tool call this turn means the agent is actively working — clear the shell-failure flag
+                // so it doesn't suppress isLegitimateStop indefinitely after a one-off failure.
+                this._lastBatchHadShellFailure = false;
                 const hadEditTool = toolCalls.some(tc => ['edit_file', 'edit_file_at_line', 'run_command', 'write_file'].includes(tc.function?.name ?? ''));
                 if (hadEditTool) {
                     this._readOnlyTurnsSinceLastEdit = 0;
@@ -8800,14 +8842,23 @@ This is 2 tool calls and always works. Do NOT retry the python3 -c command. Call
         if (!(endsWithPermissionQuestion || endsWithPhaseHandoff)) {
             return false;
         }
-        // Trust mode: allow the agent to pause for genuine permission-seeking questions.
-        // The user chose Trust (not YOLO) precisely because they want to stay in the loop.
-        // Only YOLO auto-proceeds without waiting for user input.
-        if (this.trustLevel !== 'yolo') {
+        // YOLO mode: always auto-proceed.
+        // Trust mode: auto-proceed if the agent is mid-task (tool calls already made this run)
+        // and the question is about continuing work already in scope — not a new decision.
+        // Only stop in trust mode if it's a fresh start (no tool calls yet) or a genuinely
+        // new direction the user hasn't approved.
+        if (this.trustLevel === 'trust') {
+            const isMidTask = this._toolCallsThisRun.length > 0;
+            if (!isMidTask) {
+                return false; // fresh task — stop and let user confirm scope
+            }
+            // Mid-task in trust mode: auto-proceed, same as YOLO
+        } else if (this.trustLevel !== 'yolo') {
             return false;
         }
         const toolCallHint2 = isTextMode ? ' Output only a <tool> block.' : ' Call the next tool now.';
-        const nudge = `[system: You are in YOLO mode. Do NOT ask for permission or offer a choice — pick the next logical action and do it immediately.${toolCallHint2}]`;
+        const modeLabel = this.trustLevel === 'yolo' ? 'YOLO' : 'Trust';
+        const nudge = `[system: You are in ${modeLabel} mode and already have task scope. Do NOT ask for permission or offer a choice — the user already asked you to do this. Pick the next logical action and do it immediately.${toolCallHint2}]`;
         // Keep the assistant's summary visible (streaming already rendered it) but append the
         // nudge as a user turn so the model proceeds without waiting for real user input.
         // Do NOT pop the history or call removeLastAssistant — the user already saw the response.
@@ -14203,6 +14254,12 @@ ${sampleHtml}
                     }
                 }
 
+                // Track shell failures so the next text-only turn isn't mistaken for a finished answer.
+                // Only flag genuine non-zero exits — short output on exit 0 is valid (terse command result).
+                if (exitCode !== 0) {
+                    this._lastBatchHadShellFailure = true;
+                }
+
                 resolve(result);
             };
 
@@ -15458,6 +15515,8 @@ ${sampleHtml}
     private _forceStopAfterBatch = false;
     /** Set to true when _forceStopAfterBatch is triggered by loop detection (not memory failure) — suppresses duplicate outer-loop message */
     private _forceStopWasLoopDetect = false;
+    /** Count of SSH && chain violations this run — force-stops after 3 to prevent infinite retry loops */
+    private _sshChainViolationCount = 0;
 
     /** Track how many times native tool call recovery was suppressed this turn (thinking/output mismatch loop) */
     private _nativeRecoverySuppressCount = 0;
